@@ -1,0 +1,88 @@
+name: Build Soft Body patch for Community Shaders
+
+on:
+    push:
+    workflow_dispatch:
+
+permissions:
+    contents: read
+
+env:
+    CS_TAG: v2.2.0
+    PATCH: softbody-community-shaders-2.2.0.patch
+
+jobs:
+    build:
+        runs-on: windows-2025
+        timeout-minutes: 180
+        defaults:
+            run:
+                shell: bash
+        steps:
+            - name: Keep line endings as they are
+              run: |
+                  git config --global core.autocrlf false
+                  git config --global core.longpaths true
+
+            - name: Get Community Shaders
+              uses: actions/checkout@v6
+              with:
+                  repository: community-shaders/skyrim-community-shaders
+                  ref: ${{ env.CS_TAG }}
+                  fetch-depth: 0
+                  filter: blob:none
+                  submodules: recursive
+                  persist-credentials: false
+
+            - name: Get the patch
+              uses: actions/checkout@v6
+              with:
+                  path: port
+                  persist-credentials: false
+
+            - name: Apply the patch
+              run: |
+                  git -c user.name=ci -c user.email=ci@localhost am "port/$PATCH"
+                  python tools/softbody-compat.py --root .
+
+            - name: Compile the soft body shaders
+              run: python tools/softbody-shader-check.py --root .
+
+            - name: Set up the build tools
+              uses: ./.github/actions/setup-build-environment
+              with:
+                  cache-key-suffix: softbody
+                  cmake-preset: PR
+                  build-dir: build/PR
+
+            - name: Build
+              uses: lukka/run-cmake@v10
+              with:
+                  configurePreset: PR
+                  buildPreset: PR
+
+            - name: Check the plugin exports the soft body API
+              run: |
+                  python - <<'PY'
+                  data = open('build/PR/aio/SKSE/Plugins/CommunityShaders.dll', 'rb').read()
+                  assert b'CS_GetVertexDeformationAPI' in data, 'the soft body API is not exported'
+                  PY
+
+            - name: Collect the changed files
+              run: |
+                  mkdir -p patch/SKSE/Plugins
+                  cp build/PR/aio/SKSE/Plugins/CommunityShaders.dll patch/SKSE/Plugins/
+                  git diff --name-only --diff-filter=AM "refs/tags/$CS_TAG" HEAD -- package features |
+                      sed -E 's#^package/##; s#^features/[^/]+/##' | while IFS= read -r path; do
+                          [ -f "build/PR/aio/$path" ] || { echo "::error::$path is missing from the build"; exit 1; }
+                          mkdir -p "patch/$(dirname "$path")"
+                          cp "build/PR/aio/$path" "patch/$path"
+                      done
+                  (cd patch && find . -type f | sort)
+
+            - name: Upload the mod
+              uses: actions/upload-artifact@v7
+              with:
+                  name: SoftBody-CommunityShaders-2.2.0-patch
+                  path: patch/
+                  retention-days: 90

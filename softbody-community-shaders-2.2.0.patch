@@ -1,0 +1,3261 @@
+From 1b46a61667c97d1b98d8462a16957e3fa5998a95 Mon Sep 17 00:00:00 2001
+From: soft-body-port <noreply@localhost>
+Date: Mon, 28 Dec 2026 17:12:16 -0500
+Subject: [PATCH] feat(soft-body): Soft Body on Community Shaders 2.2.0
+
+Port of the Soft Body feature from Twisted Shaders by TwistedModding
+(GPL-3.0 with the Community Shaders exceptions), without its other changes.
+Lighting bit 7, Effect bit 29, Utility bit 31; records at VS t121-t123.
+---
+ .../Soft Body/Shaders/Features/SoftBody.ini   |   2 +
+ .../Soft Body/Shaders/SoftBody/Hull.hlsli     |  22 +
+ .../Soft Body/Shaders/SoftBody/SoftBody.hlsli | 263 ++++++
+ include/CSVertexDeformationAPI.h              | 200 +++++
+ include/CSVertexDeformationRecords.LICENSE    |  21 +
+ .../CommunityShaders/Translations/en.json     |  24 +
+ package/Shaders/Common/SharedData.hlsli       |   8 +
+ package/Shaders/Effect.hlsl                   |  18 +
+ package/Shaders/Lighting.hlsl                 |  92 +-
+ package/Shaders/Utility.hlsl                  |  70 +-
+ src/Feature.cpp                               |   2 +
+ src/FeatureBuffer.cpp                         |   4 +-
+ src/Features/SoftBody.cpp                     | 797 ++++++++++++++++++
+ src/Features/SoftBody.h                       | 234 +++++
+ src/Features/SoftBodyProviders.cpp            | 471 +++++++++++
+ src/Features/SoftBodyProviders.h              |  50 ++
+ src/Globals.cpp                               |   2 +
+ src/Globals.h                                 |   2 +
+ src/Profiler.h                                |  14 +
+ src/ShaderCache.cpp                           |  18 +-
+ src/ShaderCache.h                             |  19 +-
+ src/State.cpp                                 |  35 +
+ src/State.h                                   |  14 +
+ src/Utils/AsyncShaderSet.cpp                  |   2 +-
+ src/Utils/AsyncShaderSet.h                    |  10 +-
+ src/Utils/BufferRangeAllocator.h              |  92 ++
+ tools/softbody-compat.py                      | 149 ++++
+ tools/softbody-shader-check.py                |  84 ++
+ 28 files changed, 2707 insertions(+), 12 deletions(-)
+ create mode 100644 features/Soft Body/Shaders/Features/SoftBody.ini
+ create mode 100644 features/Soft Body/Shaders/SoftBody/Hull.hlsli
+ create mode 100644 features/Soft Body/Shaders/SoftBody/SoftBody.hlsli
+ create mode 100644 include/CSVertexDeformationAPI.h
+ create mode 100644 include/CSVertexDeformationRecords.LICENSE
+ create mode 100644 src/Features/SoftBody.cpp
+ create mode 100644 src/Features/SoftBody.h
+ create mode 100644 src/Features/SoftBodyProviders.cpp
+ create mode 100644 src/Features/SoftBodyProviders.h
+ create mode 100644 src/Utils/BufferRangeAllocator.h
+ create mode 100644 tools/softbody-compat.py
+ create mode 100644 tools/softbody-shader-check.py
+
+diff --git a/features/Soft Body/Shaders/Features/SoftBody.ini b/features/Soft Body/Shaders/Features/SoftBody.ini
+new file mode 100644
+index 000000000..06ebab8e4
+--- /dev/null
++++ b/features/Soft Body/Shaders/Features/SoftBody.ini	
+@@ -0,0 +1,2 @@
++[Info]
++Version = 1-1-6
+diff --git a/features/Soft Body/Shaders/SoftBody/Hull.hlsli b/features/Soft Body/Shaders/SoftBody/Hull.hlsli
+new file mode 100644
+index 000000000..611741b0e
+--- /dev/null
++++ b/features/Soft Body/Shaders/SoftBody/Hull.hlsli	
+@@ -0,0 +1,22 @@
++// Hull shader for a vertex output that holds a SoftBody::CurvePoint as SoftBodyCurve.
++// Define SOFT_BODY_CLIP and SOFT_BODY_WORLD as its clip-space and world-space position members.
++#if defined(HULLSHADER) && defined(SOFT_BODY_CURVE)
++SoftBody::PatchConstants PatchConstant(InputPatch<VS_OUTPUT, 3> patch)
++{
++	return SoftBody::GetPatchConstants(patch[0].SoftBodyCurve, patch[1].SoftBodyCurve, patch[2].SoftBodyCurve,
++		patch[0].SOFT_BODY_CLIP, patch[1].SOFT_BODY_CLIP, patch[2].SOFT_BODY_CLIP,
++		patch[0].SOFT_BODY_WORLD.xyz, patch[1].SOFT_BODY_WORLD.xyz, patch[2].SOFT_BODY_WORLD.xyz);
++}
++
++// clang-format off
++[domain("tri")]
++[partitioning("integer")]
++[outputtopology("triangle_cw")]
++[outputcontrolpoints(3)]
++[patchconstantfunc("PatchConstant")]
++VS_OUTPUT main(InputPatch<VS_OUTPUT, 3> patch, uint id : SV_OutputControlPointID)
++{
++	return patch[id];
++}
++// clang-format on
++#endif
+diff --git a/features/Soft Body/Shaders/SoftBody/SoftBody.hlsli b/features/Soft Body/Shaders/SoftBody/SoftBody.hlsli
+new file mode 100644
+index 000000000..5e3137bef
+--- /dev/null
++++ b/features/Soft Body/Shaders/SoftBody/SoftBody.hlsli	
+@@ -0,0 +1,263 @@
++#ifndef __SOFT_BODY_HLSLI__
++#define __SOFT_BODY_HLSLI__
++
++#include "Common/Color.hlsli"
++
++// Per-vertex deformation from a provider (include/CSVertexDeformationAPI.h). SOFT_BODY is defined only
++// for the variants the Soft Body feature switches to for the Lighting, Utility and Effect draws of a
++// published shape, with that shape's records bound. Only skinned shapes are published.
++#if defined(SKINNED)
++#	if defined(VSHADER)
++#		define SOFT_BODY_VS
++#	endif
++#	if defined(HULLSHADER) || defined(DOMAINSHADER)
++#		define SOFT_BODY_CURVE
++#	endif
++
++namespace SoftBody
++{
++	// What drawing a triangle as a curved surface needs at each corner. Part of the vertex output.
++	struct CurvePoint
++	{
++		float4 Normal: TEXCOORD16;      // world space; w: how far the surface may leave the triangle here, 0 .. 1
++		float4 ClipNormal: TEXCOORD17;  // the same normal carried to clip space
++	};
++
++#	if defined(VSHADER)
++	// Mirrors CSVertexDeformationVertex
++	struct Vertex
++	{
++		float3 Offset;
++		float3 PreviousOffset;
++		int2 Rotation;  // unit quaternion x, y, z, w as four int16
++	};
++
++	// The records of every published shape, one buffer for each kind, each shape's in a row
++	StructuredBuffer<Vertex> Vertices : register(t121);
++	StructuredBuffer<uint> Contacts : register(t122);  // Pressure and stretch in the low 16 bits
++	StructuredBuffer<uint> Surfaces : register(t123);  // Rest normal and curve weight packed into four bytes
++
++	// Where the rows of the shape being drawn begin. All zero for a draw of anything else.
++	cbuffer Shape : register(b8)
++	{
++		uint VertexCount;
++		uint Flags;
++		uint FirstVertex;
++		uint FirstContact;
++		uint FirstSurface;
++		uint3 pad;
++	};
++
++	// Flags: the kinds of record the shape has
++	static const uint HasVertices = 1 << 0;
++	static const uint HasContacts = 1 << 1;
++	static const uint HasSurfaces = 1 << 2;
++	// The same records were drawn in an earlier frame: nothing has moved, and the previous offsets are the offsets
++	static const uint Settled = 1 << 3;
++	// The shape came to rest this frame. Its vertex records are still those of the frame before, whose offsets
++	// are the previous offsets.
++	static const uint Settling = 1 << 4;
++
++	struct Deformation
++	{
++		float3 Offset;
++		float3 PreviousOffset;
++		float3x3 Rotation;
++		float Published;  // 1 when the vertex has a record
++		float3 Contact;   // pressure 0 .. 1, stretch -1 .. 1, curve weight 0 .. 1
++		float3 Normal;    // smooth surface normal at rest in the shape's own space; zero when unknown
++	};
++
++	Deformation Load(uint vertexID)
++	{
++		Deformation result;
++		result.Offset = 0.0;
++		result.PreviousOffset = 0.0;
++		result.Rotation = float3x3(1, 0, 0, 0, 1, 0, 0, 0, 1);
++		result.Published = 0.0;
++		result.Contact = 0.0;
++		result.Normal = 0.0;
++
++		bool listed = vertexID < VertexCount;
++		if (listed && (Flags & HasVertices) != 0) {
++			Vertex vertex = Vertices[FirstVertex + vertexID];
++			result.Offset = vertex.Offset;
++			result.PreviousOffset = (Flags & Settled) != 0 ? vertex.Offset : vertex.PreviousOffset;
++			result.Published = 1.0;
++
++			float4 q = float4((vertex.Rotation.x << 16) >> 16, vertex.Rotation.x >> 16, (vertex.Rotation.y << 16) >> 16, vertex.Rotation.y >> 16);
++			float lengthSq = dot(q, q);
++			if (lengthSq > 0.0) {
++				q *= rsqrt(lengthSq);
++				float3 q2 = q.xyz + q.xyz;
++				float3 w = q.w * q2;
++				float3 x = q.x * q2;
++				float2 y = q.y * q2.yz;
++				float z = q.z * q2.z;
++				result.Rotation = float3x3(
++					1.0 - (y.x + z), x.y - w.z, x.z + w.y,
++					x.y + w.z, 1.0 - (x.x + z), y.y - w.x,
++					x.z - w.y, y.y + w.x, 1.0 - (x.x + y.x));
++			}
++		} else if (listed && (Flags & Settling) != 0) {
++			result.PreviousOffset = Vertices[FirstVertex + vertexID].Offset;
++		}
++
++		if (listed && (Flags & HasContacts) != 0) {
++			uint contact = Contacts[FirstContact + vertexID];
++			int stretch = (int)(contact << 16) >> 24;
++			result.Contact.xy = float2((contact & 0xFF) / 255.0, max(stretch / 127.0, -1.0));
++		}
++		if (listed && (Flags & HasSurfaces) != 0) {
++			uint surface = Surfaces[FirstSurface + vertexID];
++			result.Contact.z = (surface >> 24) / 255.0;
++			result.Normal = (int3(surface << 24, surface << 16, surface << 8) >> 24) / 127.0;
++		}
++		return result;
++	}
++
++	// boneRSMatrix already carries the deformation's rotation. Lighting and the depth pass must get
++	// the same bits out of this, or the two passes land on different depths.
++	CurvePoint GetCurvePoint(Deformation deformation, float3x3 boneRSMatrix, float4x4 viewProj)
++	{
++		precise float3 normal = mul(boneRSMatrix, deformation.Normal);
++		precise float lengthSq = dot(normal, normal);
++		normal = lengthSq > 0.0 ? normal * rsqrt(lengthSq) : 0.0;
++
++		CurvePoint curvePoint;
++		curvePoint.Normal = float4(normal, lengthSq > 0.0 ? deformation.Contact.z : 0.0);
++		curvePoint.ClipNormal = mul(viewProj, float4(normal, 0.0));
++		return curvePoint;
++	}
++#	endif  // VSHADER
++
++#	if defined(SOFT_BODY_CURVE)
++	cbuffer Tessellation : register(b0)
++	{
++		float2 HalfScreenSize;   // pixels
++		float PixelsPerSegment;  // an edge is cut into pieces about this long
++		float MaxSegments;
++		float CurveStrength;  // 0 flat .. 1 fully on the curved surface
++		float3 pad;
++	};
++
++	struct PatchConstants
++	{
++		float Edge[3] : SV_TessFactor;
++		float Inside: SV_InsideTessFactor;
++	};
++
++	// Depends on the two ends only, so both triangles at an edge cut it the same way. An edge whose
++	// ends may not curve stays whole: it borders a shape that is drawn flat.
++	float GetEdgeSegments(float4 clipA, float4 clipB, float curveA, float curveB)
++	{
++		if (max(curveA, curveB) <= 0.0)
++			return 1.0;
++		if (min(clipA.w, clipB.w) <= 0.0)
++			return MaxSegments;
++		float pixels = length((clipA.xy / clipA.w - clipB.xy / clipB.w) * HalfScreenSize);
++		return clamp(ceil(pixels / PixelsPerSegment), 1.0, MaxSegments);
++	}
++
++	// Whether no part of the curved patch can reach the screen. The curve moves a point along the corner
++	// normals, by less than the longest edge.
++	bool IsOffScreen(CurvePoint a, CurvePoint b, CurvePoint c, float4 clipA, float4 clipB, float4 clipC,
++		float3 worldA, float3 worldB, float3 worldC)
++	{
++		// How far inside the left, bottom, right and top planes the corner nearest to each one is
++		float4 inside = max(clipA.w + float4(clipA.xy, -clipA.xy), max(clipB.w + float4(clipB.xy, -clipB.xy), clipC.w + float4(clipC.xy, -clipC.xy)));
++		float front = max(clipA.w, max(clipB.w, clipC.w));
++		bool offScreen = false;
++		// A curve can only expand the patch bounds.
++		[branch] if (any(inside < 0.0) || front < 0.0) {
++			float3 ab = worldB - worldA;
++			float3 bc = worldC - worldB;
++			float3 ca = worldA - worldC;
++			float reach = CurveStrength * max(a.Normal.w, max(b.Normal.w, c.Normal.w)) * sqrt(max(dot(ab, ab), max(dot(bc, bc), dot(ca, ca))));
++			float4 margin = reach * max(abs(a.ClipNormal), max(abs(b.ClipNormal), abs(c.ClipNormal)));
++			offScreen = any(inside < -(margin.xyxy + margin.w)) || front < -margin.w;
++		}
++		return offScreen;
++	}
++
++	// All zero for a patch that is off screen, which drops it
++	PatchConstants GetPatchConstants(CurvePoint a, CurvePoint b, CurvePoint c, float4 clipA, float4 clipB, float4 clipC,
++		float3 worldA, float3 worldB, float3 worldC)
++	{
++		PatchConstants constants = (PatchConstants)0;
++		[branch] if (!IsOffScreen(a, b, c, clipA, clipB, clipC, worldA, worldB, worldC)) {
++			constants.Edge[0] = GetEdgeSegments(clipB, clipC, b.Normal.w, c.Normal.w);
++			constants.Edge[1] = GetEdgeSegments(clipC, clipA, c.Normal.w, a.Normal.w);
++			constants.Edge[2] = GetEdgeSegments(clipA, clipB, a.Normal.w, b.Normal.w);
++			constants.Inside = max(constants.Edge[0], max(constants.Edge[1], constants.Edge[2]));
++		}
++		return constants;
++	}
++
++#		define SOFT_BODY_BLEND(member) vsout.member = uvw.x * patch[0].member + uvw.y * patch[1].member + uvw.z * patch[2].member
++
++	struct Bulge
++	{
++		float4 Clip;
++		float3 World;
++	};
++
++	// Phong tessellation: the point on the flat triangle is pulled toward its projections onto the
++	// three corners' tangent planes. How far it moves along each corner's normal, with the corners at
++	// positionA, positionB and positionC.
++	float3 GetAlong(CurvePoint a, CurvePoint b, CurvePoint c, float3 positionA, float3 positionB, float3 positionC, float3 uvw)
++	{
++		precise float3 onTriangle = uvw.x * positionA + uvw.y * positionB + uvw.z * positionC;
++		precise float strength = CurveStrength * (uvw.x * a.Normal.w + uvw.y * b.Normal.w + uvw.z * c.Normal.w);
++		precise float3 along = -strength * uvw * float3(dot(onTriangle - positionA, a.Normal.xyz), dot(onTriangle - positionB, b.Normal.xyz), dot(onTriangle - positionC, c.Normal.xyz));
++		return along;
++	}
++
++	// How far the curve moves the point, in world and in clip space
++	Bulge GetBulge(CurvePoint a, CurvePoint b, CurvePoint c, float3 worldA, float3 worldB, float3 worldC, float3 uvw)
++	{
++		precise float3 along = GetAlong(a, b, c, worldA, worldB, worldC, uvw);
++
++		Bulge bulge;
++		bulge.World = along.x * a.Normal.xyz + along.y * b.Normal.xyz + along.z * c.Normal.xyz;
++		bulge.Clip = along.x * a.ClipNormal + along.y * b.ClipNormal + along.z * c.ClipNormal;
++		return bulge;
++	}
++
++	// How far the curve moved the point in the previous frame, in world space, from the corners' previous
++	// positions. The corners' previous normals are not known, so this frame's stand in for them.
++	float3 GetPreviousBulge(CurvePoint a, CurvePoint b, CurvePoint c, float3 previousA, float3 previousB, float3 previousC, float3 uvw)
++	{
++		float3 along = GetAlong(a, b, c, previousA, previousB, previousC, uvw);
++		return along.x * a.Normal.xyz + along.y * b.Normal.xyz + along.z * c.Normal.xyz;
++	}
++#	endif  // SOFT_BODY_CURVE
++
++#	if defined(PSHADER)
++	// Shades skin by what the plugin says presses on it. contact.xyz as in the vertex stage; w is 1 on a
++	// shape the plugin publishes. skin: 0 .. 1, how much of the pixel is skin. The debug views show every
++	// published shape.
++	void ShadeContact(inout float3 baseColor, float4 contact, float skin)
++	{
++		if (contact.w < 0.5)
++			return;
++
++		uint view = SharedData::softBodySettings.DebugView;
++		if (view == 1)
++			baseColor = float3(contact.x, 0.05, 0.05);
++		else if (view == 2)
++			baseColor = float3(max(contact.y, 0.0), 0.05, max(-contact.y, 0.0));
++		else if (view == 3)
++			baseColor = contact.z;
++		if (view != 0)
++			return;
++
++		// Pressing pushes the blood out of skin: paler and less saturated
++		float pale = Color::RGBToLuminance(baseColor);
++		baseColor = lerp(baseColor, lerp(baseColor, pale, 0.6) * 1.15, contact.x * skin * SharedData::softBodySettings.PressureBlanch);
++	}
++#	endif  // PSHADER
++}
++#endif  // SKINNED
++
++#endif  // __SOFT_BODY_HLSLI__
+diff --git a/include/CSVertexDeformationAPI.h b/include/CSVertexDeformationAPI.h
+new file mode 100644
+index 000000000..84e8fe377
+--- /dev/null
++++ b/include/CSVertexDeformationAPI.h
+@@ -0,0 +1,200 @@
++/* SPDX-License-Identifier: GPL-3.0-only
++ * Copyright (c) 2026 TwistedModding
++ *
++ * Vertex, contact and surface layouts originate in the MIT-licensed
++ * Soft Body interface. See CSVertexDeformationRecords.LICENSE.
++ *
++ * In-process Skyrim SE/AE vertex deformation API. Resolve
++ * CS_GetVertexDeformationAPI from the loaded renderer DLL with GetProcAddress. */
++#ifndef CS_VERTEX_DEFORMATION_API_H
++#define CS_VERTEX_DEFORMATION_API_H
++
++#include <stddef.h>
++#include <stdint.h>
++
++#ifdef _MSC_VER
++#define CS_VERTEX_DEFORMATION_CALL __cdecl
++#else
++#define CS_VERTEX_DEFORMATION_CALL
++#endif
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++typedef struct ID3D11Buffer ID3D11Buffer;
++typedef struct ID3D11DeviceContext ID3D11DeviceContext;
++
++#define CS_VERTEX_DEFORMATION_VERSION 1u
++#define CS_VERTEX_DEFORMATION_SHAPE_REST 0x1u
++#define CS_VERTEX_DEFORMATION_ROTATION_ONE 32767
++/* A bit of CSVertexDeformationStatus.capabilities: the renderer reads CSVertexDeformationShape.layer_of
++ * and accepts shapes of sizeof(CSVertexDeformationShape). */
++#define CS_VERTEX_DEFORMATION_CAPABILITY_LAYERS 0x1u
++/* The size of CSVertexDeformationShape without layer_of, the only size a renderer without
++ * CS_VERTEX_DEFORMATION_CAPABILITY_LAYERS accepts. */
++#define CS_VERTEX_DEFORMATION_SHAPE_SIZE_1 80u
++
++typedef uint64_t CSVertexDeformationProvider;
++typedef uint32_t CSVertexDeformationResult;
++enum {
++	CS_VERTEX_DEFORMATION_OK = 0,
++	CS_VERTEX_DEFORMATION_INVALID_ARGUMENT = 1,
++	CS_VERTEX_DEFORMATION_UNKNOWN_PROVIDER = 2,
++	CS_VERTEX_DEFORMATION_NOT_READY = 3,
++	CS_VERTEX_DEFORMATION_STALE_SERIAL = 4,
++	CS_VERTEX_DEFORMATION_IN_CALLBACK = 5,
++	CS_VERTEX_DEFORMATION_ERROR = 6
++};
++
++#pragma pack(push, 8)
++
++typedef struct CSVertexDeformationVertex {
++	/* World-space offsets added after skinning. Previous offset is relative to the previous skinned position. */
++	float offset[3];
++	float previous_offset[3];
++	/* World-space rotation of the skinned normal and tangent, as signed normalized
++	 * 16-bit quaternion x, y, z, w. */
++	int16_t rotation[4];
++} CSVertexDeformationVertex;
++
++typedef struct CSVertexDeformationContact {
++	/* Pressure * 255 and (current area / rest area - 1) * 127, respectively. */
++	uint8_t pressure;
++	int8_t stretch;
++} CSVertexDeformationContact;
++
++typedef struct CSVertexDeformationSurface {
++	/* The rest-pose normal in shape space, encoded as component * 127. */
++	int8_t normal[3];
++	/* The vertex's curvature weight, encoded as weight * 255. */
++	uint8_t curve;
++} CSVertexDeformationSurface;
++
++/* Called at most once per render frame when the renderer is ready. The borrowed context belongs to
++ * Skyrim's render thread. Preserve any pipeline state touched by the callback and unbind the
++ * published UAVs before returning. The callback may call publish_frame and get_status. */
++typedef void(CS_VERTEX_DEFORMATION_CALL* CSVertexDeformationRenderFrame)(
++	CSVertexDeformationProvider provider, uint64_t render_frame, ID3D11DeviceContext* context, void* user_data);
++
++typedef struct CSVertexDeformationProviderDesc {
++	uint32_t struct_size;
++	uint32_t reserved;
++	CSVertexDeformationRenderFrame render_frame;
++	void* user_data;
++} CSVertexDeformationProviderDesc;
++
++typedef struct CSVertexDeformationShape {
++	uint32_t struct_size;
++	uint32_t flags;
++	/* A live Skyrim skinned geometry pointer and an optional, nullable Skyrim vertex buffer alias.
++	 * Advance generation if the geometry identity or its vertex or surface layout is reused.
++	 * Keep the keys valid through any render frame that can use the publication. */
++	const void* geometry;
++	const void* vertex_buffer;
++	uint32_t generation;
++	uint32_t vertex_count;
++	const CSVertexDeformationVertex* vertices;
++	const CSVertexDeformationContact* contacts;
++	const CSVertexDeformationSurface* surfaces; /* Optional and immutable within a geometry generation. */
++	/* GPU arrays are structured shader-readable buffers on the game's device. GPU contacts store
++	 * pressure in bits 0–7 and signed stretch in bits 8–15 of each uint32_t record. Offsets are
++	 * expressed in records and are zero for absent buffers. */
++	ID3D11Buffer* gpu_vertices;
++	ID3D11Buffer* gpu_contacts;
++	uint32_t first_vertex;
++	uint32_t first_contact;
++	/* Optional: the geometry of another shape of the same frame that this shape is a layer of, a shape
++	 * stored where that one is, vertex for vertex, with the same vertex_count. A layer is drawn with that
++	 * shape's records and deformation in every draw of it, so it lies where that shape is drawn; its own
++	 * flags, generation, records and surfaces are not read. That shape cannot itself be a layer. Null for
++	 * a shape of its own. */
++	const void* layer_of;
++} CSVertexDeformationShape;
++
++/* Use either vertices with optional contacts, or gpu_vertices with optional gpu_contacts.
++ * Surfaces are optional CPU data in both cases, including for REST. A REST shape has no
++ * vertex or contact data. To preserve motion history before dropping GPU records, submit
++ * a final non-REST sample with zero current offsets, then wait for its sampled_serial
++ * before replacing it with REST. Carry the last rendered deformation in previous_offset.
++ * Every non-null array contains one record per vertex in the original draw's vertex ID order. */
++typedef struct CSVertexDeformationFrame {
++	uint32_t struct_size;
++	uint32_t shape_count;
++	uint64_t serial;
++	const CSVertexDeformationShape* shapes;
++} CSVertexDeformationFrame;
++
++typedef struct CSVertexDeformationStatus {
++	uint32_t struct_size;
++	uint32_t renderer_ready;
++	/* A ready Skyrim device supports GPU input. Buffer and submission-thread checks still apply. */
++	uint32_t gpu_available;
++	/* CS_VERTEX_DEFORMATION_CAPABILITY_ bits; zero from a renderer that has none. */
++	uint32_t capabilities;
++	uint64_t published_serial;
++	/* Latest serial taken into a render-frame snapshot. This is a CPU acknowledgement. */
++	uint64_t sampled_serial;
++} CSVertexDeformationStatus;
++
++/* Initialize struct_size to sizeof the corresponding version 1 type on every input and on
++ * the output status. Zero reserved fields. Every shape of a frame has the same struct_size, the stride
++ * of its shapes array: CS_VERTEX_DEFORMATION_SHAPE_SIZE_1, or sizeof(CSVertexDeformationShape) while
++ * get_status reports CS_VERTEX_DEFORMATION_CAPABILITY_LAYERS.
++ * A skinned shape that is not published but shares a published shape's vertex buffer and skeleton, such
++ * as a layer another mod draws over it, is drawn with that shape's deformation when its frame's shapes
++ * are CS_VERTEX_DEFORMATION_SHAPE_SIZE_1. With the full size a frame names its layers, and such a shape
++ * is drawn as the game draws it.
++ * The API can be called from any thread. Registering is allowed before renderer startup.
++ * unregister_provider waits for an in-progress callback and cannot be called from a callback.
++ * A callback must never wait for any unregister operation. After removal, another unregister
++ * can return UNKNOWN_PROVIDER. Drain the provider's own calls and unregister before unloading
++ * its code or callback data.
++ *
++ * Each successful publish replaces that provider's entire shape set. Supply a positive serial
++ * greater than its last accepted serial. An empty frame withdraws all shapes. Repeated geometry
++ * keys within one frame use the first entry. The earliest still-registered provider with a
++ * published entry for a geometry owns that shape, including REST entries, until the entry is
++ * withdrawn or the provider unregisters. The renderer samples the latest accepted frame, so
++ * a queued sample can be replaced before rendering. Async providers should build previous_offset
++ * from the last sampled serial instead of the last submitted serial. NOT_READY permits retrying
++ * the same serial.
++ * CPU arrays are copied synchronously. The renderer retains the GPU resources and requires
++ * GPU writes to be ordered on Skyrim's immediate context before the frame draws, with the data
++ * held stable across all passes. The render-frame callback supplies that submission point.
++ * GPU submissions require a ready device. For a single-threaded D3D11 device, they must be
++ * made on the rendering thread. CPU submissions can be staged before the renderer is ready. */
++typedef struct CSVertexDeformationAPI {
++	uint32_t struct_size;
++	uint32_t version;
++	CSVertexDeformationResult(CS_VERTEX_DEFORMATION_CALL* register_provider)(
++		const CSVertexDeformationProviderDesc* desc, CSVertexDeformationProvider* provider);
++	CSVertexDeformationResult(CS_VERTEX_DEFORMATION_CALL* publish_frame)(
++		CSVertexDeformationProvider provider, const CSVertexDeformationFrame* frame);
++	CSVertexDeformationResult(CS_VERTEX_DEFORMATION_CALL* get_status)(
++		CSVertexDeformationProvider provider, CSVertexDeformationStatus* status);
++	CSVertexDeformationResult(CS_VERTEX_DEFORMATION_CALL* unregister_provider)(CSVertexDeformationProvider provider);
++} CSVertexDeformationAPI;
++
++#pragma pack(pop)
++
++typedef const CSVertexDeformationAPI*(CS_VERTEX_DEFORMATION_CALL* CSGetVertexDeformationAPI)(uint32_t requested_version);
++#if defined(CS_VERTEX_DEFORMATION_EXPORT) && defined(_WIN32)
++__declspec(dllexport)
++#endif
++const CSVertexDeformationAPI* CS_VERTEX_DEFORMATION_CALL CS_GetVertexDeformationAPI(uint32_t requested_version);
++
++#ifdef __cplusplus
++}
++static_assert(sizeof(CSVertexDeformationVertex) == 32);
++static_assert(sizeof(CSVertexDeformationContact) == 2);
++static_assert(sizeof(CSVertexDeformationSurface) == 4);
++static_assert(offsetof(CSVertexDeformationShape, layer_of) == CS_VERTEX_DEFORMATION_SHAPE_SIZE_1);
++#elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
++_Static_assert(sizeof(CSVertexDeformationVertex) == 32, "CSVertexDeformationVertex");
++_Static_assert(sizeof(CSVertexDeformationContact) == 2, "CSVertexDeformationContact");
++_Static_assert(sizeof(CSVertexDeformationSurface) == 4, "CSVertexDeformationSurface");
++_Static_assert(offsetof(CSVertexDeformationShape, layer_of) == CS_VERTEX_DEFORMATION_SHAPE_SIZE_1, "CSVertexDeformationShape");
++#endif
++
++#endif
+diff --git a/include/CSVertexDeformationRecords.LICENSE b/include/CSVertexDeformationRecords.LICENSE
+new file mode 100644
+index 000000000..b0dfdbb68
+--- /dev/null
++++ b/include/CSVertexDeformationRecords.LICENSE
+@@ -0,0 +1,21 @@
++MIT License
++
++Copyright (c) 2026 TwistedModding
++
++Permission is hereby granted, free of charge, to any person obtaining a copy
++of this software and associated documentation files (the "Software"), to deal
++in the Software without restriction, including without limitation the rights
++to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
++copies of the Software, and to permit persons to whom the Software is
++furnished to do so, subject to the following conditions:
++
++The above copyright notice and this permission notice shall be included in all
++copies or substantial portions of the Software.
++
++THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
++AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
++SOFTWARE.
+diff --git a/package/SKSE/Plugins/CommunityShaders/Translations/en.json b/package/SKSE/Plugins/CommunityShaders/Translations/en.json
+index cfa66d400..7a0a37e29 100644
+--- a/package/SKSE/Plugins/CommunityShaders/Translations/en.json
++++ b/package/SKSE/Plugins/CommunityShaders/Translations/en.json
+@@ -4479,6 +4479,30 @@
+     "feature.skylighting.rebuild": "Rebuild Skylighting",
+     "feature.skylighting.rebuild_tooltip": "Changes below require rebuilding, a loading screen, or moving away from the current location to apply.",
+     "feature.skylighting.specular_min_visibility": "Specular Min Visibility",
++    "feature.soft_body.contact": "Contact",
++    "feature.soft_body.curve": "Curved Surface",
++    "feature.soft_body.curve_pixels": "Segment Length (pixels)",
++    "feature.soft_body.curve_pixels_tooltip": "An edge is cut into pieces about this long on screen. Lower is rounder and costs more.",
++    "feature.soft_body.curve_strength": "Curve Strength",
++    "feature.soft_body.curve_strength_tooltip": "How far the smaller triangles leave the original flat triangle. 0 = flat.",
++    "feature.soft_body.curved": "Curve Triangles",
++    "feature.soft_body.curved_tooltip": "Draws each triangle of a published shape as a curved surface made of smaller triangles, which rounds its outline up close. A shape is drawn flat where the curve is too small to see. Needs a plugin that publishes surface data.",
++    "feature.soft_body.debug_card": "Shapes drawn from the plugin's graphics card buffers: %u of %u.",
++    "feature.soft_body.debug_hint": "Paints the plugin's per-vertex data onto the shapes it publishes. A shape nothing touches is one flat colour in the pressure and stretch views.",
++    "feature.soft_body.debug_shared": "Draws of layers over a published shape: %u.",
++    "feature.soft_body.debug_shared_tooltip": "A layer another mod draws over a shape, such as a body overlay, is drawn with that shape's deformation: the plugin names it as a layer, or with an older plugin it shares the shape's vertices. The profiler times these draws as SoftBody::Layers. Zero with an overlay on screen means the overlay is drawn as the game draws it.",
++    "feature.soft_body.debug_view": "Show",
++    "feature.soft_body.debug_view_curve": "Curve weight",
++    "feature.soft_body.debug_view_off": "Off",
++    "feature.soft_body.debug_view_pressure": "Pressure",
++    "feature.soft_body.debug_view_stretch": "Stretch (red) / compression (blue)",
++    "feature.soft_body.description": "Draws the deformation a soft body plugin simulates for skinned meshes.",
++    "feature.soft_body.key_feature_1": "Lighting, motion vectors, depth and shadows all follow the deformed shape.",
++    "feature.soft_body.name": "Soft Body",
++    "feature.soft_body.pressure_blanch": "Pressed Skin Paleness",
++    "feature.soft_body.pressure_blanch_tooltip": "How pale skin turns where something presses into it. Needs a plugin that publishes contact data.",
++    "feature.soft_body.status_active": "Soft body plugin connected. Shapes published: {}",
++    "feature.soft_body.status_idle": "No soft body plugin is publishing. This feature is idle.",
+     "feature.sss.albedo_handling": "Albedo Handling",
+     "feature.sss.base_profile": "Base Profile",
+     "feature.sss.blur_radius": "Blur Radius",
+diff --git a/package/Shaders/Common/SharedData.hlsli b/package/Shaders/Common/SharedData.hlsli
+index ce097f6e1..633efc8c4 100644
+--- a/package/Shaders/Common/SharedData.hlsli
++++ b/package/Shaders/Common/SharedData.hlsli
+@@ -681,6 +681,13 @@ namespace SharedData
+ 		float4 Moons;      // x: droplet size in micrometres, y: corona strength, z: pillar brightness, w: moon halo brightness
+ 	};
+ 
++	struct SoftBodySettings
++	{
++		float PressureBlanch;  // 0 .. 1: how pale fully pressed skin turns
++		uint DebugView;        // 0 off, 1 pressure, 2 stretch, 3 curve weight
++		float2 pad;
++	};
++
+ 	cbuffer FeatureData : register(b6)
+ 	{
+ 		GrassLightingSettings grassLightingSettings;
+@@ -709,6 +716,7 @@ namespace SharedData
+ 		ProceduralSunSettings proceduralSunSettings;
+ 		ProceduralAuroraSettings proceduralAuroraSettings;
+ 		AtmosphericOpticsSettings atmosphericOpticsSettings;
++		SoftBodySettings softBodySettings;
+ 	};
+ 
+ 	Texture2D<float4> DepthTexture : register(t17);
+diff --git a/package/Shaders/Effect.hlsl b/package/Shaders/Effect.hlsl
+index 8bc59740b..8654cd66a 100644
+--- a/package/Shaders/Effect.hlsl
++++ b/package/Shaders/Effect.hlsl
+@@ -178,7 +178,15 @@ float GetProjectedV(float3 worldPosition)
+ }
+ #	endif
+ 
++#	if defined(SOFT_BODY)
++#		include "SoftBody/SoftBody.hlsli"
++#	endif
++
++#	if defined(SOFT_BODY_VS)
++VS_OUTPUT main(VS_INPUT input, uint vertexID : SV_VertexID)
++#	else
+ VS_OUTPUT main(VS_INPUT input)
++#	endif
+ {
+ 	VS_OUTPUT vsout;
+ 	precise float4 inputPosition = float4(input.Position.xyz, 1.0);
+@@ -204,6 +212,13 @@ VS_OUTPUT main(VS_INPUT input)
+ 	float3x4 boneTransformMatrix =
+ 		Skinned::GetBoneTransformMatrix(Bones, actualIndices, BonesPivot, input.BoneWeights);
+ 	precise float4 worldPosition = float4(mul(inputPosition, transpose(boneTransformMatrix)), 1);
++#		if defined(SOFT_BODY_VS)
++	SoftBody::Deformation softBody = SoftBody::Load(vertexID);
++	worldPosition.xyz += softBody.Offset;
++#			if defined(MOTIONVECTORS_NORMALS)
++	previousWorldPosition.xyz += softBody.PreviousOffset;
++#			endif
++#		endif
+ 	float4 viewPos = mul(viewProj, worldPosition);
+ #	else
+ 	precise float4 worldPosition = float4(mul(World, inputPosition), 1);
+@@ -216,6 +231,9 @@ VS_OUTPUT main(VS_INPUT input)
+ 
+ #	if defined(SKINNED)
+ 	float3x3 boneRSMatrix = Skinned::GetBoneRSMatrix(Bones, actualIndices, input.BoneWeights);
++#		if defined(SOFT_BODY_VS)
++	boneRSMatrix = mul(softBody.Rotation, boneRSMatrix);
++#		endif
+ 	float3x3 boneRSMatrixTr = transpose(boneRSMatrix);
+ #	endif
+ 
+diff --git a/package/Shaders/Lighting.hlsl b/package/Shaders/Lighting.hlsl
+index 74fc38c0b..af65518d5 100644
+--- a/package/Shaders/Lighting.hlsl
++++ b/package/Shaders/Lighting.hlsl
+@@ -17,6 +17,10 @@
+ #include "Common/Skinned.hlsli"
+ #include "Common/Triplanar.hlsli"
+ 
++#if defined(SOFT_BODY)
++#	include "SoftBody/SoftBody.hlsli"
++#endif
++
+ #if defined(FACEGEN) || defined(FACEGEN_RGB_TINT)
+ #	define SKIN
+ #endif
+@@ -65,7 +69,7 @@ struct VS_INPUT
+ };
+ #endif
+ 
+-struct VS_OUTPUT
++struct RasterOutput
+ {
+ 	float4 Position: SV_POSITION0;
+ #if (defined(PROJECTED_UV) && !defined(SKINNED)) || defined(LANDSCAPE)
+@@ -99,7 +103,23 @@ struct VS_OUTPUT
+ 	float4 FogParam: COLOR1;
+ 
+ 	float3 ModelPosition: TEXCOORD12;
++
++	// Last: a pixel shader without Skinned, as the engine builds for meshes without model space normals, does not read
++	// it, and it may only leave out outputs at the end
++#if defined(SOFT_BODY) && defined(SKINNED)
++	float4 SoftBodyContact: TEXCOORD13;  // pressure, stretch, curve weight; w: 1 on a shape the soft body plugin publishes
++#endif
++};
++
++#if defined(SOFT_BODY) && defined(SKINNED) && !defined(PSHADER)
++struct VS_OUTPUT : RasterOutput
++{
++	SoftBody::CurvePoint SoftBodyCurve;
+ };
++#else
++typedef RasterOutput VS_OUTPUT;
++#endif
++
+ #ifdef VSHADER
+ 
+ cbuffer PerTechnique : register(b0)
+@@ -165,7 +185,7 @@ float2 GetTreeShiftVector(float4 position, float4 color)
+ #		include "ExtendedMaterials/ExtendedMaterialsLodTerrain.hlsli"
+ #	endif
+ 
+-#	if defined(TREE_WIND_VS)
++#	if defined(TREE_WIND_VS) || defined(SOFT_BODY_VS)
+ VS_OUTPUT main(VS_INPUT input, uint vertexID : SV_VertexID)
+ #	else
+ VS_OUTPUT main(VS_INPUT input)
+@@ -219,6 +239,12 @@ VS_OUTPUT main(VS_INPUT input)
+ 	float3x4 worldMatrix = Skinned::GetBoneTransformMatrix(Bones, actualIndices, BonesPivot, input.BoneWeights);
+ 	precise float4 worldPosition = float4(mul(inputPosition, transpose(worldMatrix)), 1);
+ 
++#		if defined(SOFT_BODY_VS)
++	SoftBody::Deformation softBody = SoftBody::Load(vertexID);
++	previousWorldPosition.xyz += softBody.PreviousOffset;
++	worldPosition.xyz += softBody.Offset;
++#		endif
++
+ 	float4 viewPos = mul(ViewProj, worldPosition);
+ #	else  // !SKINNED
+ #		if defined(TREE_WIND_VS)
+@@ -252,7 +278,11 @@ VS_OUTPUT main(VS_INPUT input)
+ #	endif
+ 
+ #	if defined(SKINNED)
++#		if defined(SOFT_BODY_VS)
++	float3x3 boneRSMatrix = mul(softBody.Rotation, (float3x3)worldMatrix);
++#		else
+ 	float3x3 boneRSMatrix = Skinned::GetBoneRSMatrix(Bones, actualIndices, input.BoneWeights);
++#		endif
+ #	endif
+ 
+ #	if !defined(MODELSPACENORMALS)
+@@ -327,6 +357,11 @@ VS_OUTPUT main(VS_INPUT input)
+ 
+ 	vsout.ModelPosition = input.Position.xyz;
+ 
++#	if defined(SOFT_BODY_VS)
++	vsout.SoftBodyContact = float4(softBody.Contact, softBody.Published);
++	vsout.SoftBodyCurve = SoftBody::GetCurvePoint(softBody, boneRSMatrix, ViewProj);
++#	endif
++
+ #	if defined(EM_VT_BAKE)
+ 	// Extended Materials terrain virtual texture bake: the landscape seen from above, drawn into the
+ 	// scratch tile of the page being baked (VTBakeRect: xy tile minimum minus the camera, zw tile size,
+@@ -339,6 +374,48 @@ VS_OUTPUT main(VS_INPUT input)
+ }
+ #endif  // VSHADER
+ 
++#if defined(SOFT_BODY_CURVE)
++#	define SOFT_BODY_CLIP Position
++#	define SOFT_BODY_WORLD WorldPosition
++#	include "SoftBody/Hull.hlsli"
++
++#	if defined(DOMAINSHADER)
++[domain("tri")] RasterOutput main(SoftBody::PatchConstants constants, float3 uvw : SV_DomainLocation, const OutputPatch<VS_OUTPUT, 3> patch) {
++	RasterOutput vsout;
++	SOFT_BODY_BLEND(Position);
++	SOFT_BODY_BLEND(TexCoord0);
++#		if defined(WORLD_MAP)
++	SOFT_BODY_BLEND(InputPosition);
++#		endif
++	SOFT_BODY_BLEND(TBN0);
++	SOFT_BODY_BLEND(TBN1);
++	SOFT_BODY_BLEND(TBN2);
++#		if defined(EYE)
++	SOFT_BODY_BLEND(EyeNormal);
++#		elif defined(LANDSCAPE)
++	SOFT_BODY_BLEND(LandBlendWeights1);
++	SOFT_BODY_BLEND(LandBlendWeights2);
++#		endif
++	// Keep this blend's mad sequence independent of the precise curve calculation.
++	precise float4 interpolatedWorldPosition = mad(uvw.z, patch[2].WorldPosition, mad(uvw.x, patch[0].WorldPosition, uvw.y * patch[1].WorldPosition));
++	vsout.WorldPosition = interpolatedWorldPosition;
++	SOFT_BODY_BLEND(PreviousWorldPosition);
++	SOFT_BODY_BLEND(Color);
++	SOFT_BODY_BLEND(FogParam);
++	SOFT_BODY_BLEND(ModelPosition);
++	SOFT_BODY_BLEND(SoftBodyContact);
++
++	SoftBody::Bulge bulge = SoftBody::GetBulge(patch[0].SoftBodyCurve, patch[1].SoftBodyCurve, patch[2].SoftBodyCurve,
++		patch[0].WorldPosition.xyz, patch[1].WorldPosition.xyz, patch[2].WorldPosition.xyz, uvw);
++	vsout.Position += bulge.Clip;
++	vsout.WorldPosition.xyz += bulge.World;
++	vsout.PreviousWorldPosition.xyz += SoftBody::GetPreviousBulge(patch[0].SoftBodyCurve, patch[1].SoftBodyCurve, patch[2].SoftBodyCurve,
++		patch[0].PreviousWorldPosition.xyz, patch[1].PreviousWorldPosition.xyz, patch[2].PreviousWorldPosition.xyz, uvw);
++	return vsout;
++}
++#	endif
++#endif
++
+ typedef VS_OUTPUT PS_INPUT;
+ 
+ #if defined(TERRAIN_BLENDING)
+@@ -2586,6 +2663,17 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
+ 	}
+ #	endif
+ 
++#	if defined(SOFT_BODY) && defined(SKINNED)
++	// Skin as Subsurface Scattering finds it: the face and skin tint techniques keep the skin mask in the
++	// diffuse alpha. Beast races' fur and scales do not blanch.
++	float contactSkin = 0.0;
++#		if defined(SKIN)
++	if (!(Permutation::ExtraShaderDescriptor & Permutation::ExtraFlags::IsBeastRace))
++		contactSkin = saturate(baseColor.a);
++#		endif
++	SoftBody::ShadeContact(baseColor.xyz, input.SoftBodyContact, contactSkin);
++#	endif
++
+ 	MaterialProperties material = (MaterialProperties)0;
+ 
+ 	material.F0 = 0;
+diff --git a/package/Shaders/Utility.hlsl b/package/Shaders/Utility.hlsl
+index 2c82441f6..a33617239 100644
+--- a/package/Shaders/Utility.hlsl
++++ b/package/Shaders/Utility.hlsl
+@@ -5,6 +5,10 @@
+ #include "Common/Random.hlsli"
+ #include "Common/SharedData.hlsli"
+ #include "Common/Skinned.hlsli"
++
++#if defined(SOFT_BODY)
++#	include "SoftBody/SoftBody.hlsli"
++#endif
+ #if defined(RENDER_SHADOWMASK) || defined(RENDER_SHADOWMASKSPOT) || defined(RENDER_SHADOWMASKPB) || defined(RENDER_SHADOWMASKDPB)
+ #	define RENDER_SHADOWMASK_ANY
+ #endif
+@@ -35,7 +39,7 @@ struct VS_INPUT
+ };
+ #endif
+ 
+-struct VS_OUTPUT
++struct RasterOutput
+ {
+ 	float4 PositionCS: SV_POSITION0;
+ 
+@@ -84,6 +88,16 @@ struct VS_OUTPUT
+ #endif
+ };
+ 
++#if defined(SOFT_BODY_UTILITY_CURVE) && defined(SKINNED) && !defined(PSHADER)
++struct VS_OUTPUT : RasterOutput
++{
++	SoftBody::CurvePoint SoftBodyCurve;
++	float3 SoftBodyWorldPosition: TEXCOORD18;
++};
++#else
++typedef RasterOutput VS_OUTPUT;
++#endif
++
+ #ifdef VSHADER
+ cbuffer PerTechnique : register(b0)
+ {
+@@ -120,13 +134,17 @@ float2 SmoothSaturate(float2 value)
+ #		include "ExtendedMaterials/ExtendedMaterialsLodTerrain.hlsli"
+ #	endif
+ 
+-#	if defined(TREE_WIND_VS)
++#	if defined(TREE_WIND_VS) || defined(SOFT_BODY_VS)
+ VS_OUTPUT main(VS_INPUT input, uint vertexID : SV_VertexID)
+ #	else
+ VS_OUTPUT main(VS_INPUT input)
+ #	endif
+ {
+ 	VS_OUTPUT vsout;
++#	if defined(SOFT_BODY_VS) && defined(SOFT_BODY_UTILITY_CURVE)
++	vsout.SoftBodyCurve = (SoftBody::CurvePoint)0;
++	vsout.SoftBodyWorldPosition = 0.0;
++#	endif
+ 
+ #	if (defined(RENDER_DEPTH) && defined(RENDER_SHADOWMASK_ANY)) || SHADOWFILTER == 2
+ 	vsout.PositionCS.xy = input.PositionMS.xy;
+@@ -178,6 +196,16 @@ VS_OUTPUT main(VS_INPUT input)
+ 	float3x4 worldMatrix = Skinned::GetBoneTransformMatrix(Bones, boneIndices, FrameBuffer::CameraPosAdjust.xyz, input.BoneWeights);
+ 	precise float4 positionWS = float4(mul(positionMS, transpose(worldMatrix)), 1);
+ 
++#			if defined(SOFT_BODY_VS)
++	// Same deformation as Lighting.hlsl, so depth and shadow passes match the lit shape
++	SoftBody::Deformation softBody = SoftBody::Load(vertexID);
++	positionWS.xyz += softBody.Offset;
++#				if defined(SOFT_BODY_UTILITY_CURVE)
++	vsout.SoftBodyCurve = SoftBody::GetCurvePoint(softBody, mul(softBody.Rotation, (float3x3)worldMatrix), FrameBuffer::CameraViewProj);
++	vsout.SoftBodyWorldPosition = positionWS.xyz;
++#				endif
++#			endif
++
+ 	positionCS = mul(FrameBuffer::CameraViewProj, positionWS);
+ #		else
+ 	precise float4x4 modelViewProj = mul(FrameBuffer::CameraViewProj, World);
+@@ -206,7 +234,11 @@ VS_OUTPUT main(VS_INPUT input)
+ #		if defined(RENDER_NORMAL)
+ 	float3 normalVS = float3(1, 1, 1);
+ #			if defined(SKINNED)
++#				if defined(SOFT_BODY_VS)
++	float3x3 boneRSMatrix = mul(softBody.Rotation, (float3x3)worldMatrix);
++#				else
+ 	float3x3 boneRSMatrix = Skinned::GetBoneRSMatrix(Bones, boneIndices, input.BoneWeights);
++#				endif
+ 	normalMS = normalize(mul(normalMS, transpose(boneRSMatrix)));
+ 	normalVS = mul(FrameBuffer::CameraView, float4(normalMS, 0)).xyz;
+ #			else
+@@ -292,6 +324,40 @@ VS_OUTPUT main(VS_INPUT input)
+ }
+ #endif
+ 
++// The depth pass and the flat-projection shadow map passes are drawn curved; the Soft Body feature binds
++// these stages for nothing else
++#if defined(SOFT_BODY_CURVE) && defined(SOFT_BODY_UTILITY_CURVE)
++#	define SOFT_BODY_CLIP PositionCS
++#	define SOFT_BODY_WORLD SoftBodyWorldPosition
++#	include "SoftBody/Hull.hlsli"
++
++#	if defined(DOMAINSHADER)
++[domain("tri")] RasterOutput main(SoftBody::PatchConstants constants, float3 uvw : SV_DomainLocation, const OutputPatch<VS_OUTPUT, 3> patch) {
++	RasterOutput vsout;
++	SOFT_BODY_BLEND(PositionCS);
++#		if defined(ALPHA_TEST) || defined(ADDITIONAL_ALPHA_MASK)
++	SOFT_BODY_BLEND(TexCoord1);
++#		endif
++#		if defined(ALPHA_TEST) && defined(VC) && !defined(TREE_ANIM)
++	SOFT_BODY_BLEND(Alpha);
++#		endif
++
++	vsout.PositionCS += SoftBody::GetBulge(patch[0].SoftBodyCurve, patch[1].SoftBodyCurve, patch[2].SoftBodyCurve,
++		patch[0].SoftBodyWorldPosition, patch[1].SoftBodyWorldPosition, patch[2].SoftBodyWorldPosition, uvw).Clip;
++#		if defined(RENDER_SHADOWMAP) && !defined(RENDER_SHADOWMAP_PB)
++	vsout.CasterClipZW = vsout.PositionCS.zw;
++#		endif
++#		if defined(RENDER_SHADOWMAP) && defined(RENDER_SHADOWMAP_CLAMPED)
++	vsout.PositionCS.z = max(0, vsout.PositionCS.z);
++#		endif
++#		if defined(ALPHA_TEST) || defined(ADDITIONAL_ALPHA_MASK)
++	vsout.TexCoord1.xy = vsout.PositionCS.zw;
++#		endif
++	return vsout;
++}
++#	endif
++#endif
++
+ typedef VS_OUTPUT PS_INPUT;
+ 
+ struct PS_OUTPUT
+diff --git a/src/Feature.cpp b/src/Feature.cpp
+index 53795c5a0..538f8eb60 100644
+--- a/src/Feature.cpp
++++ b/src/Feature.cpp
+@@ -35,6 +35,7 @@
+ #include "Features/Skin.h"
+ #include "Features/SkySync.h"
+ #include "Features/Skylighting.h"
++#include "Features/SoftBody.h"
+ #include "Features/SubsurfaceScattering.h"
+ #include "Features/TerrainBlending.h"
+ #include "Features/TerrainHelper.h"
+@@ -285,6 +286,7 @@ const std::vector<Feature*>& Feature::GetFeatureList()
+ 		&globals::features::unifiedWater,
+ 		&globals::features::extendedHorizon,
+ 		&globals::features::treeWind,
++		&globals::features::softBody,
+ 		&globals::features::wind,
+ 		&globals::features::exponentialHeightFog,
+ 		&globals::features::hdrDisplay,
+diff --git a/src/FeatureBuffer.cpp b/src/FeatureBuffer.cpp
+index 9c7763871..e5f508987 100644
+--- a/src/FeatureBuffer.cpp
++++ b/src/FeatureBuffer.cpp
+@@ -22,6 +22,7 @@
+ #include "Features/RealRain.h"
+ #include "Features/Skin.h"
+ #include "Features/Skylighting.h"
++#include "Features/SoftBody.h"
+ #include "Features/TerrainBlending.h"
+ #include "Features/TerrainShadows.h"
+ #include "Features/TerrainVariation.h"
+@@ -77,5 +78,6 @@ std::pair<unsigned char*, size_t> GetFeatureBufferData(bool a_inWorld)
+ 		globals::features::viewAtmosphere.settings,
+ 		globals::features::proceduralSun.GetCommonBufferData(),
+ 		globals::features::proceduralAurora.GetCommonBufferData(),
+-		globals::features::atmosphericOptics.GetCommonBufferData());
++		globals::features::atmosphericOptics.GetCommonBufferData(),
++		globals::features::softBody.GetCommonBufferData());
+ }
+diff --git a/src/Features/SoftBody.cpp b/src/Features/SoftBody.cpp
+new file mode 100644
+index 000000000..3689ae3ef
+--- /dev/null
++++ b/src/Features/SoftBody.cpp
+@@ -0,0 +1,797 @@
++#include "SoftBody.h"
++
++#include <imgui.h>
++
++#include "../I18n/I18n.h"
++#include "Globals.h"
++#include "Profiler.h"
++#include "ShaderCache.h"
++#include "SoftBodyProviders.h"
++#include "State.h"
++#include "Utils/DebugSection.h"
++#include "Utils/UI.h"
++
++#define I18N_KEY_PREFIX "feature.soft_body."
++
++NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(
++	SoftBody::Settings,
++	PressureBlanch,
++	Curved,
++	CurvePixelsPerSegment,
++	CurveStrength)
++
++namespace
++{
++	// Mirror SoftBody::Vertices, the two buffers after it and SoftBody::Shape in SoftBody.hlsli
++	constexpr UINT kRecordSlot = 121;
++	constexpr UINT kShapeSlot = 8;
++	constexpr uint32_t kHasVertices = 1 << 0;
++	constexpr uint32_t kHasContacts = 1 << 1;
++	constexpr uint32_t kHasSurfaces = 1 << 2;
++	constexpr uint32_t kSettled = 1 << 3;
++	constexpr uint32_t kSettling = 1 << 4;
++
++	constexpr const char* kPoolNames[] = { "SoftBody::Vertices", "SoftBody::Contacts", "SoftBody::Surfaces" };
++	constexpr UINT kRecordSizes[] = { sizeof(CSVertexDeformationVertex), sizeof(uint32_t), sizeof(CSVertexDeformationSurface) };
++	constexpr float kMinPixelsPerSegment = 4.0f;
++	constexpr float kMaxPixelsPerSegment = 40.0f;
++	constexpr float kMaxSegments = 16.0f;
++	// Layer draws past this many in a frame go untimed, so they cannot use up the profiler's timers
++	constexpr uint32_t kTimedLayerDraws = 32;
++
++	// A shadow map is cut finer than the screen: what its flat pieces miss of the curve must stay inside the shadow bias
++	constexpr float kShadowSegmentScale = 0.5f;
++
++	// A shape is drawn flat where the curve leaves its triangles by less than this: in pixels on screen, in world units in a shadow map
++	constexpr float kFlatPixels = 0.5f;
++	constexpr float kFlatShadowDepth = 0.05f;
++
++	constexpr auto kUtilityShadowMap = static_cast<uint32_t>(SIE::ShaderCache::UtilityShaderFlags::RenderShadowmap);
++	constexpr auto kCurvedUtilityPasses = static_cast<uint32_t>(SIE::ShaderCache::UtilityShaderFlags::RenderDepth) | kUtilityShadowMap;
++	// Utility passes that keep flat triangles: Utility.hlsl has no domain shader for them
++	constexpr auto kFlatUtilityPasses = static_cast<uint32_t>(SIE::ShaderCache::UtilityShaderFlags::RenderNormal) |
++	                                    static_cast<uint32_t>(SIE::ShaderCache::UtilityShaderFlags::DebugShadowSplit) |
++	                                    static_cast<uint32_t>(SIE::ShaderCache::UtilityShaderFlags::RenderShadowmask) |
++	                                    static_cast<uint32_t>(SIE::ShaderCache::UtilityShaderFlags::RenderShadowmaskSpot) |
++	                                    static_cast<uint32_t>(SIE::ShaderCache::UtilityShaderFlags::RenderShadowmaskPb) |
++	                                    static_cast<uint32_t>(SIE::ShaderCache::UtilityShaderFlags::RenderShadowmaskDpb) |
++	                                    static_cast<uint32_t>(SIE::ShaderCache::UtilityShaderFlags::RenderBaseTexture) |
++	                                    static_cast<uint32_t>(SIE::ShaderCache::UtilityShaderFlags::LocalMapFogOfWar);
++
++	/** @brief The descriptor bit that selects a shader type's SOFT_BODY variant. */
++	uint32_t GetVariantBit(RE::BSShader::Type a_type)
++	{
++		switch (a_type) {
++		case RE::BSShader::Type::Lighting:
++			return static_cast<uint32_t>(SIE::ShaderCache::LightingShaderFlags::SoftBody);
++		case RE::BSShader::Type::Utility:
++			return static_cast<uint32_t>(SIE::ShaderCache::UtilityShaderFlags::SoftBody);
++		default:
++			return static_cast<uint32_t>(SIE::ShaderCache::EffectShaderFlags::SoftBody);
++		}
++	}
++
++	/** @brief How far a curve of full strength leaves the middle of a triangle at rest, in shape units: what 99 of 100 triangles stay under. */
++	/// FLT_MAX when the mesh has no readable positions. Mirrors SoftBody::GetBulge in SoftBody.hlsli.
++	float MeasureCurveDepth(const RE::NiSkinPartition& a_skin, const SoftBodyProviders::SurfaceRecords& a_surfaces)
++	{
++		using Vertex = RE::BSGraphics::Vertex;
++		struct Corner
++		{
++			RE::NiPoint3 position;
++			RE::NiPoint3 normal;
++			float weight;
++		};
++
++		std::vector<float> depths;
++		for (uint32_t i = 0; i < a_skin.numPartitions; ++i) {
++			const auto& partition = a_skin.partitions[i];
++			const auto* mesh = partition.buffData;
++			// Texture coordinates from byte 16 on mean the positions before them are whole floats
++			if (!mesh || !mesh->rawVertexData || !mesh->rawIndexData || !mesh->vertexDesc.HasFlag(Vertex::VF_VERTEX) ||
++				mesh->vertexDesc.GetAttributeOffset(Vertex::VA_TEXCOORD0) < 16)
++				return FLT_MAX;
++			const size_t stride = (std::bit_cast<uint64_t>(mesh->vertexDesc) & 0xF) * sizeof(uint32_t);
++
++			for (uint32_t triangle = 0; triangle < partition.triangles; ++triangle) {
++				std::array<Corner, 3> corners;
++				for (uint32_t corner = 0; corner < 3; ++corner) {
++					const uint32_t vertex = mesh->rawIndexData[triangle * 3 + corner];
++					if (vertex >= a_surfaces.size())
++						return FLT_MAX;
++					auto& [position, normal, weight] = corners[corner];
++					std::memcpy(&position, mesh->rawVertexData + vertex * stride, sizeof(position));
++					const auto& surface = a_surfaces[vertex];
++					normal = { static_cast<float>(surface.normal[0]), static_cast<float>(surface.normal[1]), static_cast<float>(surface.normal[2]) };
++					normal.Unitize();
++					weight = surface.curve / 255.0f;
++				}
++				const auto middle = (corners[0].position + corners[1].position + corners[2].position) / 3.0f;
++				RE::NiPoint3 bulge;
++				float weight = 0.0f;
++				for (const auto& corner : corners) {
++					bulge += corner.normal * (middle - corner.position).Dot(corner.normal);
++					weight += corner.weight;
++				}
++				depths.push_back(bulge.Length() * weight / 9.0f);
++			}
++		}
++		if (depths.empty())
++			return FLT_MAX;
++		const auto high = depths.begin() + (depths.size() - 1) * 99 / 100;
++		std::ranges::nth_element(depths, high);
++		return *high;
++	}
++}
++
++bool SoftBody::CanCurveUtility(uint32_t a_descriptor)
++{
++	// The paraboloid bit only selects a projection in a shadow map pass.
++	constexpr auto paraboloid = kUtilityShadowMap | static_cast<uint32_t>(SIE::ShaderCache::UtilityShaderFlags::RenderShadowmapPb);
++	return (a_descriptor & kCurvedUtilityPasses) && !(a_descriptor & kFlatUtilityPasses) && (a_descriptor & paraboloid) != paraboloid;
++}
++
++struct SoftBody::Hooks
++{
++	template <RE::BSShader::Type>
++	struct SetupGeometry
++	{
++		static void thunk(RE::BSShader* a_shader, RE::BSRenderPass* a_pass, uint32_t a_renderFlags)
++		{
++			func(a_shader, a_pass, a_renderFlags);
++			globals::features::softBody.BeginDraw(*a_shader, a_pass);
++		}
++		static inline REL::Relocation<decltype(thunk)> func;
++	};
++
++	template <RE::BSShader::Type>
++	struct RestoreGeometry
++	{
++		static void thunk(RE::BSShader* a_shader, RE::BSRenderPass* a_pass, uint32_t a_renderFlags)
++		{
++			globals::features::softBody.EndDraw();
++			func(a_shader, a_pass, a_renderFlags);
++		}
++		static inline REL::Relocation<decltype(thunk)> func;
++	};
++
++	template <RE::BSShader::Type Type>
++	static void Install(REL::VariantID a_vtable)
++	{
++		stl::write_vfunc<0x6, SetupGeometry<Type>>(a_vtable);
++		stl::write_vfunc<0x7, RestoreGeometry<Type>>(a_vtable);
++	}
++};
++
++void SoftBody::DrawSettings()
++{
++	if (publishing)
++		ImGui::Text("%s", std::vformat(T(TKEY("status_active"), "Soft body plugin connected. Shapes published: {}"), std::make_format_args(publishedShapes)).c_str());
++	else
++		ImGui::Text("%s", T(TKEY("status_idle"), "No soft body plugin is publishing. This feature is idle."));
++
++	ImGui::SeparatorText(T(TKEY("curve"), "Curved Surface"));
++	ImGui::Checkbox(T(TKEY("curved"), "Curve Triangles"), &settings.Curved);
++	if (auto _tt = Util::HoverTooltipWrapper()) {
++		ImGui::Text("%s", T(TKEY("curved_tooltip"), "Draws each triangle of a published shape as a curved surface made of smaller triangles, which rounds its outline up close. A shape is drawn flat where the curve is too small to see. Needs a plugin that publishes surface data."));
++	}
++	{
++		auto _ = Util::DisableGuard(!settings.Curved);
++		ImGui::SliderFloat(T(TKEY("curve_pixels"), "Segment Length (pixels)"), &settings.CurvePixelsPerSegment, kMinPixelsPerSegment, kMaxPixelsPerSegment, "%.0f", ImGuiSliderFlags_AlwaysClamp);
++		if (auto _tt = Util::HoverTooltipWrapper()) {
++			ImGui::Text("%s", T(TKEY("curve_pixels_tooltip"), "An edge is cut into pieces about this long on screen. Lower is rounder and costs more."));
++		}
++		ImGui::SliderFloat(T(TKEY("curve_strength"), "Curve Strength"), &settings.CurveStrength, 0.0f, 1.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
++		if (auto _tt = Util::HoverTooltipWrapper()) {
++			ImGui::Text("%s", T(TKEY("curve_strength_tooltip"), "How far the smaller triangles leave the original flat triangle. 0 = flat."));
++		}
++	}
++
++	ImGui::SeparatorText(T(TKEY("contact"), "Contact"));
++	ImGui::SliderFloat(T(TKEY("pressure_blanch"), "Pressed Skin Paleness"), &settings.PressureBlanch, 0.0f, 1.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
++	if (auto _tt = Util::HoverTooltipWrapper()) {
++		ImGui::Text("%s", T(TKEY("pressure_blanch_tooltip"), "How pale skin turns where something presses into it. Needs a plugin that publishes contact data."));
++	}
++}
++
++void SoftBody::DrawDebugSection()
++{
++	Util::DebugSection section;
++	if (!section)
++		return;
++
++	section.Hint(T(TKEY("debug_hint"), "Paints the plugin's per-vertex data onto the shapes it publishes. A shape nothing touches is one flat colour in the pressure and stretch views."));
++
++	ImGui::Text(T(TKEY("debug_card"), "Shapes drawn from the plugin's graphics card buffers: %u of %u."), cardShapes, publishedShapes);
++	ImGui::Text(T(TKEY("debug_shared"), "Draws of layers over a published shape: %u."), sharedDrawsLastFrame);
++	if (auto _tt = Util::HoverTooltipWrapper()) {
++		ImGui::Text("%s", T(TKEY("debug_shared_tooltip"), "A layer another mod draws over a shape, such as a body overlay, is drawn with that shape's deformation: the plugin names it as a layer, or with an older plugin it shares the shape's vertices. The profiler times these draws as SoftBody::Layers. Zero with an overlay on screen means the overlay is drawn as the game draws it."));
++	}
++
++	const char* views[] = {
++		T(TKEY("debug_view_off"), "Off"),
++		T(TKEY("debug_view_pressure"), "Pressure"),
++		T(TKEY("debug_view_stretch"), "Stretch (red) / compression (blue)"),
++		T(TKEY("debug_view_curve"), "Curve weight")
++	};
++	int view = static_cast<int>(debugView);
++	if (ImGui::Combo(T(TKEY("debug_view"), "Show"), &view, views, static_cast<int>(std::size(views))))
++		debugView = static_cast<DebugView>(view);
++}
++
++void SoftBody::LoadSettings(json& o_json)
++{
++	settings = o_json;
++}
++
++void SoftBody::SaveSettings(json& o_json)
++{
++	o_json = settings;
++}
++
++void SoftBody::RestoreDefaultSettings()
++{
++	settings = {};
++}
++
++void SoftBody::ClearShaderCache()
++{
++	curveShaders.Cancel();
++	curveStages.clear();
++}
++
++SoftBody::CommonBufferData SoftBody::GetCommonBufferData() const
++{
++	return {
++		std::clamp(settings.PressureBlanch, 0.0f, 1.0f),
++		static_cast<uint>(debugView)
++	};
++}
++
++void SoftBody::DataLoaded()
++{
++	Hooks::Install<RE::BSShader::Type::Lighting>(RE::VTABLE_BSLightingShader[0]);
++	Hooks::Install<RE::BSShader::Type::Utility>(RE::VTABLE_BSUtilityShader[0]);
++	Hooks::Install<RE::BSShader::Type::Effect>(RE::VTABLE_BSEffectShader[0]);
++}
++
++void SoftBody::BeginFrame()
++{
++	curveShaders.Publish();
++	shapes.clear();
++	layers.clear();
++	byVertexBuffer.clear();
++	sharedDrawsLastFrame = std::exchange(sharedDraws, 0);
++	curveStrength = settings.Curved && settings.CurveStrength > 0.0f ? std::min(settings.CurveStrength, 1.0f) : 0.0f;
++
++	auto* device = globals::d3d::device;
++	if (device != resourceDevice) {
++		ClearShaderCache();
++		pools = {};
++		surfaceRanges = {};
++		slots.clear();
++		curveBuffer.reset();
++		curveBufferData = {};
++		resourceDevice = device;
++	}
++
++	auto* state = globals::state;
++	const bool enabled = device && globals::d3d::context && globals::shaderCache->IsEnabled() && state->enableVShaders &&
++	                     state->ShaderEnabled(RE::BSShader::Type::Lighting) &&
++	                     state->ShaderEnabled(RE::BSShader::Type::Utility) &&
++	                     state->ShaderEnabled(RE::BSShader::Type::Effect);
++	SoftBodyProviders::SetReady(device, enabled);
++	const auto previous = std::exchange(publications, {});
++	if (enabled) {
++		SoftBodyProviders::RunCallbacks(frame, globals::d3d::context);
++		publications = SoftBodyProviders::Snapshot();
++	}
++
++	const auto findPreviousPublication = [&previous](uint64_t a_provider) {
++		const auto prior = std::ranges::lower_bound(previous, a_provider, {}, [](const auto& a_publication) { return a_publication->provider; });
++		return prior != previous.end() && (*prior)->provider == a_provider ? prior->get() : nullptr;
++	};
++	for (const auto& publication : publications) {
++		const auto* prior = findPreviousPublication(publication->provider);
++		const uint64_t previousSerial = prior ? prior->serial : 0;
++		for (const auto& shape : publication->shapes)
++			shapes.push_back({ &shape, publication->provider, publication->serial, previousSerial, publication->namesLayers });
++	}
++
++	const auto byGeometry = [](const FrameShape& a_shape) { return a_shape.shape->geometry; };
++	std::ranges::sort(shapes, [&](const FrameShape& a_left, const FrameShape& a_right) {
++		if (byGeometry(a_left) == byGeometry(a_right))
++			return a_left.provider < a_right.provider;
++		return std::less<const void*>{}(byGeometry(a_left), byGeometry(a_right));
++	});
++	shapes.erase(std::ranges::unique(shapes, {}, byGeometry).begin(), shapes.end());
++	// Layers hold no records: each is drawn with the entry of the shape it lies on
++	std::vector<const SoftBodyProviders::Shape*> layerShapes;
++	for (const auto& entry : shapes) {
++		if (entry.shape->layerOf)
++			layerShapes.push_back(entry.shape);
++	}
++	std::erase_if(shapes, [](const FrameShape& a_entry) { return a_entry.shape->layerOf != nullptr; });
++
++	std::array<uint32_t, kDynamicKinds> records{};
++	std::array<std::unordered_map<const void*, uint32_t>, kDynamicKinds> placed;
++	for (auto& entry : shapes) {
++		const auto& shape = *entry.shape;
++		auto& slot = slots[shape.geometry];
++		if (slot.provider != entry.provider || slot.vertexCount != shape.vertexCount || slot.generation != shape.generation) {
++			FreeSurfaceRange(slot);
++			slot = {};
++			slot.provider = entry.provider;
++			slot.vertexCount = shape.vertexCount;
++			slot.generation = shape.generation;
++		} else if (!shape.surfaces) {
++			FreeSurfaceRange(slot);
++			slot.surface = {};
++		}
++		entry.settling = shape.rest && entry.serial != entry.previousSerial && entry.previousSerial != 0 &&
++		                 slot.ranges[kVertices].uploaded == entry.previousSerial && slot.lastDrawn == frame - 1;
++		const bool needsRecords[kDynamicKinds] = { shape.vertices || entry.settling, shape.contacts != nullptr };
++		bool shared[kDynamicKinds]{};
++		bool fits = true;
++		for (size_t kind = 0; kind < kDynamicKinds; ++kind) {
++			if (!needsRecords[kind])
++				continue;
++			if (const auto it = placed[kind].find(RecordsOf(shape, kind)); it != placed[kind].end()) {
++				entry.first[kind] = it->second;
++				shared[kind] = true;
++				continue;
++			}
++			if (shape.vertexCount > UINT_MAX / kRecordSizes[kind] - records[kind]) {
++				fits = false;
++				break;
++			}
++			entry.first[kind] = records[kind];
++		}
++		if (!fits)
++			continue;
++
++		slot.seen = frame;
++		entry.slot = &slot;
++		for (size_t kind = 0; kind < kDynamicKinds; ++kind) {
++			if (!needsRecords[kind] || shared[kind])
++				continue;
++			if (const void* data = RecordsOf(shape, kind))
++				placed[kind].emplace(data, records[kind]);
++			records[kind] += shape.vertexCount;
++		}
++	}
++	std::erase_if(slots, [this](const auto& a_slot) {
++		if (a_slot.second.seen == frame)
++			return false;
++		FreeSurfaceRange(a_slot.second);
++		return true;
++	});
++	for (size_t kind = 0; kind < kDynamicKinds; ++kind) {
++		if (records[kind] > pools[kind].capacity)
++			GrowPool(static_cast<Kind>(kind), records[kind]);
++	}
++	std::erase_if(shapes, [this](const FrameShape& a_entry) {
++		if (!a_entry.slot)
++			return true;
++		for (size_t kind = 0; kind < kDynamicKinds; ++kind) {
++			if (a_entry.first[kind] && *a_entry.first[kind] + a_entry.shape->vertexCount > pools[kind].capacity) {
++				a_entry.slot->ranges = {};
++				return true;
++			}
++		}
++		return false;
++	});
++	AllocateSurfaceRanges();
++
++	cardShapes = 0;
++	std::array<std::unordered_map<const void*, uint32_t>, kDynamicKinds> sources;
++	for (uint32_t index = 0; index < shapes.size(); ++index) {
++		auto& entry = shapes[index];
++		auto& ranges = entry.slot->ranges;
++		for (size_t kind = 0; kind < kDynamicKinds; ++kind) {
++			auto& range = ranges[kind];
++			if (range.first != entry.first[kind] || range.epoch != pools[kind].epoch)
++				range = { entry.first[kind], pools[kind].epoch };
++			const void* data = RecordsOf(*entry.shape, kind);
++			entry.source[kind] = data ? sources[kind].try_emplace(data, index).first->second : index;
++		}
++		auto& vertices = ranges[kVertices];
++		if (entry.settling && !vertices.uploaded) {
++			// A moved REST range still needs the preceding CPU offsets for motion vectors.
++			const auto& oldShapes = findPreviousPublication(entry.provider)->shapes;
++			const auto old = std::ranges::find(oldShapes, entry.shape->geometry, &SoftBodyProviders::Shape::geometry);
++			if (old != oldShapes.end() && old->generation == entry.shape->generation && old->vertices && old->vertices->size() == entry.shape->vertexCount) {
++				Upload(kVertices, *vertices.first, entry.shape->vertexCount, old->vertices->data());
++				vertices.uploaded = entry.previousSerial;
++			} else {
++				entry.settling = false;
++			}
++		}
++
++		if (entry.shape->vertexBuffer && !entry.namesLayers)
++			byVertexBuffer.push_back(&entry);
++		cardShapes += entry.shape->vertexView.get() != nullptr;
++	}
++	std::ranges::sort(byVertexBuffer, [](const FrameShape* a_left, const FrameShape* a_right) {
++		if (a_left->shape->vertexBuffer != a_right->shape->vertexBuffer)
++			return std::less<const void*>{}(a_left->shape->vertexBuffer, a_right->shape->vertexBuffer);
++		if (a_left->provider != a_right->provider)
++			return a_left->provider < a_right->provider;
++		return std::less<const void*>{}(a_left->shape->geometry, a_right->shape->geometry);
++	});
++
++	for (const auto* layer : layerShapes) {
++		const auto base = std::ranges::lower_bound(shapes, layer->layerOf, std::less<const void*>{}, byGeometry);
++		if (base != shapes.end() && base->shape->geometry == layer->layerOf && base->shape->vertexCount == layer->vertexCount)
++			layers.push_back({ layer->geometry, &*base });
++	}
++
++	publishing = !publications.empty();
++	publishedShapes = static_cast<uint32_t>(shapes.size() + layers.size());
++}
++
++const void* SoftBody::RecordsOf(const SoftBodyProviders::Shape& a_shape, size_t a_kind)
++{
++	return a_kind == kVertices ? static_cast<const void*>(a_shape.vertices.get()) : a_shape.contacts.get();
++}
++
++void SoftBody::AllocateSurfaceRanges()
++{
++	const auto allocate = [this](const FrameShape& a_entry) {
++		auto& first = a_entry.slot->surface.first;
++		if (first || !a_entry.shape->surfaces)
++			return true;
++		const auto offset = surfaceRanges.Allocate(a_entry.shape->vertexCount);
++		if (offset == UINT32_MAX)
++			return false;
++		first = offset;
++		return true;
++	};
++
++	uint64_t unplaced = 0;
++	for (const auto& entry : shapes) {
++		if (!allocate(entry))
++			unplaced += entry.shape->vertexCount;
++	}
++	if (!unplaced)
++		return;
++
++	// Grow once for all pending surfaces, keeping the offsets already assigned.
++	const auto capacity = surfaceRanges.Capacity();
++	const auto requested = static_cast<uint32_t>(std::min<uint64_t>(UINT_MAX / kRecordSizes[kSurfaces], capacity + unplaced));
++	if (requested > capacity) {
++		GrowPool(kSurfaces, requested);
++		surfaceRanges.Grow(pools[kSurfaces].capacity);
++	}
++	std::erase_if(shapes, [&](const FrameShape& a_entry) {
++		if (allocate(a_entry))
++			return false;
++		a_entry.slot->ranges = {};
++		return true;
++	});
++}
++
++void SoftBody::FreeSurfaceRange(const Slot& a_slot)
++{
++	if (a_slot.surface.first)
++		surfaceRanges.Free(*a_slot.surface.first, a_slot.vertexCount);
++}
++
++void SoftBody::GrowPool(Kind a_kind, uint32_t a_records)
++try {
++	const UINT stride = kRecordSizes[a_kind];
++	const auto capacity = std::min(UINT_MAX / stride, a_records + a_records / 2);
++	D3D11_BUFFER_DESC desc{};
++	desc.ByteWidth = stride * capacity;
++	desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
++	desc.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;
++	desc.StructureByteStride = stride;
++	auto buffer = std::make_unique<Buffer>(desc, nullptr, kPoolNames[a_kind]);
++	buffer->CreateSRV(SoftBodyProviders::ViewOfRecords(capacity));
++	auto& pool = pools[a_kind];
++	if (a_kind == kSurfaces && pool.buffer) {
++		const D3D11_BOX oldRange{ 0, 0, 0, pool.buffer->desc.ByteWidth, 1, 1 };
++		globals::d3d::context->CopySubresourceRegion(buffer->resource.get(), 0, 0, 0, 0, pool.buffer->resource.get(), 0, &oldRange);
++	}
++	pool = { std::move(buffer), capacity, pool.epoch + 1 };
++} catch (const std::exception& a_error) {
++	logger::warn("[Soft Body] Could not allocate {} for {} CPU records: {}", kPoolNames[a_kind], a_records, a_error.what());
++}
++
++void SoftBody::Upload(Kind a_kind, uint32_t a_first, uint32_t a_count, const void* a_records)
++{
++	const auto& pool = *pools[a_kind].buffer;
++	const UINT stride = pool.desc.StructureByteStride;
++	const D3D11_BOX row{ a_first * stride, 0, 0, (a_first + a_count) * stride, 1, 1 };
++	globals::d3d::context->UpdateSubresource(pool.resource.get(), 0, &row, a_records, 0, 0);
++}
++
++void SoftBody::BeginDraw(const RE::BSShader& a_shader, const RE::BSRenderPass* a_pass)
++{
++	EndDraw();
++	if (const uint current = globals::state->frameCount; frame != current) {
++		frame = current;
++		// Runs inside the first draw of the frame, so it is timed apart from whichever pass made that draw
++		const Profiler::ScopedPass timing(*globals::profiler, "SoftBody::Frame");
++		BeginFrame();
++	}
++	if (shapes.empty())
++		return;
++
++	const auto* geometry = a_pass->geometry;
++	if (!geometry)
++		return;
++	const auto* skin = geometry->GetGeometryRuntimeData().skinInstance.get();
++	if (!skin)
++		return;
++	const void* skeleton = skin->rootParent;
++
++	const auto* entry = FindOwn(geometry);
++	const bool own = entry != nullptr;
++	if (!own)
++		entry = FindLayer(geometry);
++	if (!entry && !own)
++		entry = FindShared(skin, skeleton);
++	if (!entry)
++		return;
++	if (!own)
++		++sharedDraws;
++
++	const auto& shape = *entry->shape;
++	auto& slot = *entry->slot;
++	if (own)
++		slot.skeleton = skeleton;
++
++	auto& vertices = shapes[entry->source[kVertices]].slot->ranges[kVertices];
++	auto& contacts = shapes[entry->source[kContacts]].slot->ranges[kContacts];
++	auto& surfaces = slot.surface;
++	const bool uploadVertices = shape.vertices && vertices.uploaded != entry->serial;
++	const bool uploadContacts = contacts.first && contacts.uploaded != entry->serial;
++	const bool uploadSurfaces = surfaces.first && !surfaces.uploaded;
++	std::optional<Profiler::ScopedPass> uploadTiming;
++	if (uploadVertices || uploadContacts || uploadSurfaces)
++		uploadTiming.emplace(*globals::profiler, "SoftBody::Upload");
++	if (uploadVertices) {
++		Upload(kVertices, *vertices.first, shape.vertexCount, shape.vertices->data());
++		vertices.uploaded = entry->serial;
++	}
++	if (uploadContacts) {
++		contactScratch.assign(shape.vertexCount, 0);
++		for (uint32_t i = 0; i < shape.vertexCount; ++i)
++			std::memcpy(&contactScratch[i], &(*shape.contacts)[i], sizeof(CSVertexDeformationContact));
++		Upload(kContacts, *contacts.first, shape.vertexCount, contactScratch.data());
++		contacts.uploaded = entry->serial;
++	}
++	if (uploadSurfaces) {
++		Upload(kSurfaces, *surfaces.first, shape.vertexCount, shape.surfaces->data());
++		surfaces.uploaded = true;
++	}
++	uploadTiming.reset();
++	// A shape drawn from another's records holds them as well: its range is the same
++	slot.ranges[kVertices].uploaded = vertices.uploaded;
++	slot.ranges[kContacts].uploaded = contacts.uploaded;
++
++	const bool onCard = shape.vertexView.get() != nullptr;
++	const bool hasVertices = onCard || shape.vertices;
++	const bool hasContacts = shape.contactView.get() || shape.contacts;
++	const bool hasSurfaces = surfaces.first.has_value();
++	const bool repeated = entry->serial == entry->previousSerial;
++	const bool continued = slot.lastDrawn == frame - 1 || (slot.lastDrawn == frame && !slot.resetMotion);
++	const uint32_t flags = (hasVertices ? kHasVertices : 0) | (hasContacts ? kHasContacts : 0) | (hasSurfaces ? kHasSurfaces : 0) | (entry->settling ? kSettling : 0);
++	if (!flags)
++		return;
++
++	// Only this draw switches to the variants built with SOFT_BODY; the shader technique's own stay bound for everything else
++	auto* state = globals::state;
++	auto* shaderCache = globals::shaderCache;
++	const auto type = a_shader.shaderType.get();
++	const uint32_t variantBit = GetVariantBit(type);
++	const bool switchPixel = state->customPixelShader && type == RE::BSShader::Type::Lighting;
++	const auto* vertexShader = state->customVertexShader ? shaderCache->GetVertexShader(a_shader, state->modifiedVertexDescriptor | variantBit) : nullptr;
++	const auto* pixelShader = switchPixel ? shaderCache->GetPixelShader(a_shader, state->modifiedPixelDescriptor | variantBit) : nullptr;
++	if (!vertexShader || (switchPixel && !pixelShader))
++		slot.missed = frame;
++	// Deformed only from the frame after one in which every pass of the shape had its variants, so the passes agree on depth
++	if (frame - slot.missed <= 1)
++		return;
++
++	if (slot.lastDrawn != frame) {
++		slot.resetMotion = !continued;
++		slot.lastDrawn = frame;
++		if (curveStrength > 0.0f && hasSurfaces)
++			ChooseCurve(*entry, *geometry);
++	}
++	const ShapeBufferData shapeData{
++		shape.vertexCount,
++		flags | (repeated || slot.resetMotion ? kSettled : 0),
++		onCard ? shape.firstVertex : vertices.first.value_or(0),
++		onCard ? shape.firstContact : contacts.first.value_or(0),
++		surfaces.first.value_or(0)
++	};
++	if (!slot.shape || std::memcmp(&shapeData, &slot.shapeData, sizeof(shapeData)) != 0) {
++		if (!slot.shape)
++			slot.shape = std::make_unique<ConstantBuffer>(ConstantBufferDesc<ShapeBufferData>(), "SoftBody::Shape");
++		slot.shapeData = shapeData;
++		slot.shape->Update(shapeData);
++	}
++
++	ID3D11ShaderResourceView* views[kKinds] = {
++		onCard ? shape.vertexView.get() : (vertices.first ? pools[kVertices].buffer->srv.get() : nullptr),
++		onCard ? shape.contactView.get() : (contacts.first ? pools[kContacts].buffer->srv.get() : nullptr),
++		hasSurfaces ? pools[kSurfaces].buffer->srv.get() : nullptr
++	};
++	auto* context = globals::d3d::context;
++	ID3D11Buffer* shapeBuffer = slot.shape->CB();
++	context->VSSetShaderResources(kRecordSlot, kKinds, views);
++	context->VSSetConstantBuffers(kShapeSlot, 1, &shapeBuffer);
++	context->VSSetShader(reinterpret_cast<ID3D11VertexShader*>(vertexShader->shader), nullptr, 0);
++	if (pixelShader)
++		context->PSSetShader(reinterpret_cast<ID3D11PixelShader*>(pixelShader->shader), nullptr, 0);
++	// Whatever looks shaders up during the draw (curved stages, other features) finds the variant
++	state->modifiedVertexDescriptor |= variantBit;
++	if (pixelShader)
++		state->modifiedPixelDescriptor |= variantBit;
++	variant = variantBit;
++	pixelVariant = pixelShader != nullptr;
++	bound = true;
++	const bool shadowMap = type == RE::BSShader::Type::Utility && (state->modifiedVertexDescriptor & kUtilityShadowMap);
++	curvePending = curveStrength > 0.0f && hasSurfaces && (shadowMap ? slot.curvedShadow : slot.curved);
++	// Spans the draw until EndDraw: what a layer costs on top of the shape it lies on
++	if (!own && sharedDraws <= kTimedLayerDraws)
++		layerTiming.emplace(*globals::profiler, "SoftBody::Layers");
++}
++
++void SoftBody::ChooseCurve(const FrameShape& a_entry, const RE::BSGeometry& a_geometry)
++{
++	auto& slot = *a_entry.slot;
++	const auto* skin = a_geometry.GetGeometryRuntimeData().skinInstance.get();
++	if (!slot.curveDepth)
++		slot.curveDepth = skin->skinPartition ? MeasureCurveDepth(*skin->skinPartition, *a_entry.shape->surfaces) : FLT_MAX;
++
++	// The main camera decides for every pass but the shadow maps, so depth and lighting always agree
++	slot.curved = slot.curvedShadow = true;
++	const auto* camera = RE::Main::WorldRootCamera();
++	if (!camera || *slot.curveDepth == FLT_MAX)
++		return;
++	const float depth = *slot.curveDepth * curveStrength * (skin->rootParent ? skin->rootParent->world.scale : 1.0f);
++	const auto& sphere = a_geometry.worldBound;
++	const float distance = sphere.center.GetDistance(camera->world.translate) - sphere.radius;
++	const float pixelsAtOneUnit = globals::game::graphicsState->screenHeight / (2.0f * std::abs(camera->GetRuntimeData2().viewFrustum.fTop));
++	slot.curved = !(sphere.radius > 0.0f && depth * pixelsAtOneUnit < kFlatPixels * distance);
++	slot.curvedShadow = slot.curved && depth > kFlatShadowDepth;
++}
++
++bool SoftBody::Deforms(const RE::BSGeometry& a_geometry) const
++{
++	const auto* skin = a_geometry.GetGeometryRuntimeData().skinInstance.get();
++	return skin && !shapes.empty() && (FindOwn(&a_geometry) || FindLayer(&a_geometry) || FindShared(skin, skin->rootParent));
++}
++
++const SoftBody::FrameShape* SoftBody::FindOwn(const void* a_geometry) const
++{
++	const auto it = std::ranges::lower_bound(shapes, a_geometry, std::less<const void*>{},
++		[](const FrameShape& a_entry) -> const void* { return a_entry.shape->geometry; });
++	return it != shapes.end() && it->shape->geometry == a_geometry ? &*it : nullptr;
++}
++
++const SoftBody::FrameShape* SoftBody::FindShared(const RE::NiSkinInstance* a_skin, const void* a_skeleton) const
++{
++	const auto* partition = a_skin->skinPartition.get();
++	if (!a_skeleton || !partition || !partition->numPartitions || !partition->partitions[0].buffData)
++		return nullptr;
++
++	const void* buffer = partition->partitions[0].buffData->vertexBuffer;
++	const auto vertexBuffer = [](const FrameShape* a_entry) { return a_entry->shape->vertexBuffer; };
++	for (auto it = std::ranges::lower_bound(byVertexBuffer, buffer, std::less<const void*>{}, vertexBuffer);
++		it != byVertexBuffer.end() && vertexBuffer(*it) == buffer; ++it) {
++		if ((*it)->slot->skeleton == a_skeleton)
++			return *it;
++	}
++	return nullptr;
++}
++
++const SoftBody::FrameShape* SoftBody::FindLayer(const void* a_geometry) const
++{
++	const auto it = std::ranges::lower_bound(layers, a_geometry, std::less<const void*>{}, &Layer::geometry);
++	return it != layers.end() && it->geometry == a_geometry ? it->base : nullptr;
++}
++
++const SoftBody::CurveStages& SoftBody::GetCurveStages(const RE::BSShader& a_shader, uint32_t a_descriptor)
++{
++	const auto type = a_shader.shaderType.get();
++	const auto [it, added] = curveStages.try_emplace({ type, a_descriptor });
++	if (added) {
++		// Compiled on the shader cache's pool; the shape is drawn flat until both stages are in
++		const wchar_t* path = type == RE::BSShader::Type::Lighting ? L"Data\\Shaders\\Lighting.hlsl" : L"Data\\Shaders\\Utility.hlsl";
++		auto defines = SIE::ShaderCache::GetDefinePairs(a_shader, a_descriptor);
++		curveShaders.Add(it->second.hull, path, defines);
++		curveShaders.Add(it->second.domain, path, std::move(defines));
++	}
++	return it->second;
++}
++
++void SoftBody::PreDraw()
++{
++	auto* state = globals::state;
++	if (!curvePending || state->IsTessellating())
++		return;
++
++	// The stages take the vertex shader's output, so the draw must be using this build's vertex shader
++	const auto* shader = state->currentShader;
++	if (!shader || !state->customVertexShader)
++		return;
++	const auto type = shader->shaderType.get();
++	const uint32_t descriptor = state->modifiedVertexDescriptor | curveVertexFlags;
++	const bool utility = type == RE::BSShader::Type::Utility;
++	if (utility) {
++		if (!CanCurveUtility(descriptor))
++			return;
++	} else if (type != RE::BSShader::Type::Lighting) {
++		return;
++	}
++
++	const auto& stages = GetCurveStages(*shader, descriptor);
++	if (!stages.hull || !stages.domain)
++		return;
++
++	if (!curveBuffer)
++		curveBuffer = std::make_unique<ConstantBuffer>(ConstantBufferDesc<CurveBufferData>(), "SoftBody::Curve");
++	// Edges are cut by their length in pixels of the target being drawn, the screen or a shadow map, which the
++	// engine's viewport for this draw gives. Passes into the same target get the same values, so they cut an
++	// edge into the same pieces.
++	UINT count = 1;
++	D3D11_VIEWPORT viewport{};
++	globals::d3d::context->RSGetViewports(&count, &viewport);
++	const bool shadowMap = utility && (descriptor & kUtilityShadowMap) != 0;
++	const CurveBufferData data{
++		{ viewport.Width * 0.5f, viewport.Height * 0.5f },
++		std::clamp(settings.CurvePixelsPerSegment, kMinPixelsPerSegment, kMaxPixelsPerSegment) * (shadowMap ? kShadowSegmentScale : 1.0f),
++		kMaxSegments,
++		curveStrength
++	};
++	if (std::memcmp(&data, &curveBufferData, sizeof(data)) != 0) {
++		curveBufferData = data;
++		curveBuffer->Update(&data, sizeof(data));
++	}
++
++	state->BeginTessellation(stages.hull.get(), stages.domain.get(), curveBuffer->CB());
++}
++
++void SoftBody::SwitchCurve(uint32_t a_vertexFlags)
++{
++	curveVertexFlags = a_vertexFlags;
++	auto* state = globals::state;
++	if (!curvePending || !state->IsTessellating())
++		return;
++	state->EndTessellation();
++	PreDraw();
++}
++
++void SoftBody::EndDraw()
++{
++	curvePending = false;
++	curveVertexFlags = 0;
++	globals::state->EndTessellation();
++	auto* context = globals::d3d::context;
++	if (bound) {
++		ID3D11ShaderResourceView* views[kKinds] = {};
++		ID3D11Buffer* shape = nullptr;
++		context->VSSetShaderResources(kRecordSlot, kKinds, views);
++		context->VSSetConstantBuffers(kShapeSlot, 1, &shape);
++		bound = false;
++	}
++	if (variant) {
++		// Back to the technique's own shaders, which the engine takes to be bound
++		auto* state = globals::state;
++		context->VSSetShader(reinterpret_cast<ID3D11VertexShader*>(state->customVertexShader->shader), nullptr, 0);
++		state->modifiedVertexDescriptor &= ~variant;
++		if (pixelVariant) {
++			context->PSSetShader(reinterpret_cast<ID3D11PixelShader*>(state->customPixelShader->shader), nullptr, 0);
++			state->modifiedPixelDescriptor &= ~variant;
++		}
++		variant = 0;
++	}
++	layerTiming.reset();
++}
++
++#undef I18N_KEY_PREFIX
+diff --git a/src/Features/SoftBody.h b/src/Features/SoftBody.h
+new file mode 100644
+index 000000000..73e8d7050
+--- /dev/null
++++ b/src/Features/SoftBody.h
+@@ -0,0 +1,234 @@
++#pragma once
++
++#include "Buffer.h"
++#include "Feature.h"
++#include "Profiler.h"
++#include "Utils/AsyncShaderSet.h"
++#include "Utils/BufferRangeAllocator.h"
++
++namespace SoftBodyProviders
++{
++	struct Publication;
++	struct Shape;
++}
++
++/** @brief Draws skinned meshes using the frame's published per-vertex deformation records. */
++struct SoftBody : Feature
++{
++	virtual inline std::string GetName() override { return "Soft Body"; }
++	virtual inline std::string GetDisplayName() override { return T("feature.soft_body.name", "Soft Body"); }
++	virtual inline std::string GetShortName() override { return "SoftBody"; }
++	virtual inline std::string_view GetShaderDefineName() override { return "SOFT_BODY"; }
++	virtual std::string_view GetCategory() const override { return FeatureCategories::kCharacters; }
++
++	virtual std::pair<std::string, std::vector<std::string>> GetFeatureSummary() override
++	{
++		return { T("feature.soft_body.description", "Draws the deformation a soft body plugin simulates for skinned meshes."),
++			{ T("feature.soft_body.key_feature_1", "Lighting, motion vectors, depth and shadows all follow the deformed shape.") } };
++	}
++
++	virtual void DrawSettings() override;
++	virtual bool HasDebugSection() const override { return true; }
++	virtual void DrawDebugSection() override;
++	virtual void LoadSettings(json& o_json) override;
++	virtual void SaveSettings(json& o_json) override;
++	virtual void RestoreDefaultSettings() override;
++	virtual void ClearShaderCache() override;
++
++	/** @brief Installs the geometry hooks for deformation providers. */
++	virtual void DataLoaded() override;
++
++	/** @brief Binds the vertex records of a published shape and its SOFT_BODY shader variants for the draw that follows. */
++	void BeginDraw(const RE::BSShader& a_shader, const RE::BSRenderPass* a_pass);
++	/** @brief Once the engine has set its state for the draw: switches a shape with surface records to curved triangles. */
++	void PreDraw();
++	/** @brief Descriptor bits of a vertex shader another feature binds over this draw's, such as Fur Shells'; rebinds the curved stages to match if they are bound. Cleared at EndDraw. */
++	void SwitchCurve(uint32_t a_vertexFlags);
++	void EndDraw();
++
++	/** @brief Whether the Utility pass can draw curved triangles. */
++	static bool CanCurveUtility(uint32_t a_descriptor);
++
++	/** @brief Whether a skinned geometry draws with published vertices, as of the last frame. Safe while no frame begins. */
++	bool Deforms(const RE::BSGeometry& a_geometry) const;
++
++	struct Settings
++	{
++		float PressureBlanch = 0.35f;
++		bool Curved = true;
++		float CurvePixelsPerSegment = 10.0f;
++		float CurveStrength = 0.75f;
++	} settings;
++
++	/// Mirrored by SharedData::SoftBodySettings.
++	struct alignas(16) CommonBufferData
++	{
++		float PressureBlanch;
++		uint DebugView;
++		float pad[2];
++	};
++	STATIC_ASSERT_ALIGNAS_16(CommonBufferData);
++
++	/** @brief The settings in the form the lighting shader reads. */
++	CommonBufferData GetCommonBufferData() const;
++
++	struct Hooks;
++
++private:
++	// The kinds of record, in the order of their slots from t121
++	enum Kind : size_t
++	{
++		kVertices,
++		kContacts,
++		kSurfaces,
++		kKinds
++	};
++	static constexpr size_t kDynamicKinds = kSurfaces;
++
++	struct RecordPool
++	{
++		std::unique_ptr<Buffer> buffer;
++		uint32_t capacity = 0;
++		uint32_t epoch = 0;
++	};
++
++	struct RecordRange
++	{
++		std::optional<uint32_t> first;
++		uint32_t epoch = 0;
++		uint64_t uploaded = 0;
++	};
++
++	struct SurfaceRange
++	{
++		std::optional<uint32_t> first;
++		bool uploaded = false;
++	};
++
++	/// Mirrored by SoftBody::Shape in SoftBody.hlsli.
++	struct ShapeBufferData
++	{
++		uint32_t VertexCount = 0;
++		uint32_t Flags = 0;
++		uint32_t FirstVertex = 0;
++		uint32_t FirstContact = 0;
++		uint32_t FirstSurface = 0;
++		uint32_t pad[3] = {};
++	};
++	STATIC_ASSERT_ALIGNAS_16(ShapeBufferData);
++
++	struct Slot
++	{
++		uint64_t provider = 0;
++		uint32_t vertexCount = 0;
++		uint32_t generation = 0;
++
++		std::array<RecordRange, kDynamicKinds> ranges;
++		SurfaceRange surface;
++		std::unique_ptr<ConstantBuffer> shape;
++		ShapeBufferData shapeData{};
++		const void* skeleton = nullptr;
++		uint missed = 0;
++		std::optional<uint> lastDrawn;
++		bool resetMotion = false;
++		uint seen = 0;
++		std::optional<float> curveDepth;  // MeasureCurveDepth's answer, once the shape is drawn
++		bool curved = true;               // this frame, in every pass but the shadow maps
++		bool curvedShadow = true;
++	};
++
++	struct FrameShape
++	{
++		const SoftBodyProviders::Shape* shape;
++		uint64_t provider;
++		uint64_t serial;
++		uint64_t previousSerial;
++		bool namesLayers;
++		Slot* slot = nullptr;
++		std::array<std::optional<uint32_t>, kDynamicKinds> first{};
++		// Index in shapes of the entry whose slot tracks the upload of each kind; another entry when the two share records
++		std::array<uint32_t, kDynamicKinds> source{};
++		bool settling = false;
++	};
++
++	// A shape published as a layer of another, drawn with that shape's entry
++	struct Layer
++	{
++		const void* geometry;
++		const FrameShape* base;
++	};
++
++	// Hull and domain shader for one vertex shader variant; each null until its compile lands, or for good when it failed
++	struct CurveStages
++	{
++		winrt::com_ptr<ID3D11HullShader> hull;
++		winrt::com_ptr<ID3D11DomainShader> domain;
++	};
++
++	/// Mirrored by SoftBody::Tessellation in SoftBody.hlsli.
++	struct CurveBufferData
++	{
++		float HalfScreenSize[2];
++		float PixelsPerSegment;
++		float MaxSegments;
++		float CurveStrength;
++		float pad[3] = {};
++	};
++	STATIC_ASSERT_ALIGNAS_16(CurveBufferData);
++
++	/** @brief Samples each provider once and resolves the frame's geometry owners. */
++	void BeginFrame();
++	void AllocateSurfaceRanges();
++	void FreeSurfaceRange(const Slot& a_slot);
++	/** @brief Decides once a frame whether a shape's curve is deep enough to show, on screen and in shadow maps. */
++	void ChooseCurve(const FrameShape& a_entry, const RE::BSGeometry& a_geometry);
++	/** @brief Grows the pool for one kind of CPU record. */
++	void GrowPool(Kind a_kind, uint32_t a_records);
++	/** @brief Updates a range of a pool. */
++	void Upload(Kind a_kind, uint32_t a_first, uint32_t a_count, const void* a_records);
++	/** @brief Finds a published shape with the same vertex buffer and skeleton. */
++	/// The CPU records of a kind a shape was published with; shapes of one publication given the same records share them.
++	static const void* RecordsOf(const SoftBodyProviders::Shape& a_shape, size_t a_kind);
++	const FrameShape* FindShared(const RE::NiSkinInstance* a_skin, const void* a_skeleton) const;
++	const FrameShape* FindOwn(const void* a_geometry) const;
++	const FrameShape* FindLayer(const void* a_geometry) const;
++	const CurveStages& GetCurveStages(const RE::BSShader& a_shader, uint32_t a_descriptor);
++
++	std::vector<std::shared_ptr<const SoftBodyProviders::Publication>> publications;
++	std::vector<FrameShape> shapes;
++	std::vector<Layer> layers;  // by geometry
++	std::unordered_map<const void*, Slot> slots;
++	std::vector<const FrameShape*> byVertexBuffer;
++	std::vector<uint32_t> contactScratch;
++	std::array<RecordPool, kKinds> pools;
++	Util::BufferRangeAllocator surfaceRanges;
++	ID3D11Device* resourceDevice = nullptr;
++	uint32_t cardShapes = 0;
++	uint32_t sharedDraws = 0;
++	uint32_t sharedDrawsLastFrame = 0;
++	std::optional<Profiler::ScopedPass> layerTiming;
++	uint frame = UINT_MAX;
++	bool bound = false;
++	uint32_t variant = 0;           // descriptor bit of the SOFT_BODY variants bound for this draw, 0 when none are
++	bool pixelVariant = false;      // the pixel shader was switched too
++	bool curvePending = false;      // the shape bound for this draw is to be curved
++	uint32_t curveVertexFlags = 0;  // descriptor bits of the vertex shader bound over this build's for the current draw
++	float curveStrength = 0.0f;
++	std::map<std::pair<RE::BSShader::Type, uint32_t>, CurveStages> curveStages;  // nodes stay put while their compiles run
++	Util::AsyncShaderSet curveShaders;
++	std::unique_ptr<ConstantBuffer> curveBuffer;
++	CurveBufferData curveBufferData{};  // what curveBuffer holds
++
++	enum class DebugView : uint
++	{
++		Off,
++		Pressure,
++		Stretch,
++		Curve
++	};
++	DebugView debugView = DebugView::Off;
++
++	// Shown on the settings page
++	bool publishing = false;
++	uint32_t publishedShapes = 0;
++};
+diff --git a/src/Features/SoftBodyProviders.cpp b/src/Features/SoftBodyProviders.cpp
+new file mode 100644
+index 000000000..e3370dfe0
+--- /dev/null
++++ b/src/Features/SoftBodyProviders.cpp
+@@ -0,0 +1,471 @@
++#define CS_VERTEX_DEFORMATION_EXPORT
++#include "SoftBodyProviders.h"
++#undef CS_VERTEX_DEFORMATION_EXPORT
++
++#include <condition_variable>
++#include <map>
++#include <mutex>
++#include <optional>
++#include <thread>
++#include <unordered_map>
++#include <unordered_set>
++
++#include "Utils/D3D.h"
++
++namespace
++{
++#ifdef SOFT_BODY_LAYERS
++	constexpr uint32_t kCapabilities = CS_VERTEX_DEFORMATION_CAPABILITY_LAYERS;
++#else
++	constexpr uint32_t kCapabilities = 0;
++#endif
++
++	using SoftBodyProviders::Publication;
++	using SoftBodyProviders::Shape;
++	using SoftBodyProviders::SurfaceRecords;
++
++	struct BufferView
++	{
++		uint32_t stride;
++		uint32_t count;
++		winrt::com_ptr<ID3D11ShaderResourceView> view;
++	};
++
++	using BufferViews = std::unordered_map<ID3D11Buffer*, BufferView>;
++
++	struct SurfaceEntry
++	{
++		uint32_t generation;
++		std::shared_ptr<const SurfaceRecords> records;
++	};
++
++	using SurfaceCache = std::unordered_map<const void*, SurfaceEntry>;
++
++	template <class T>
++	using RecordCopies = std::unordered_map<const T*, std::shared_ptr<const std::vector<T>>>;
++
++	struct PublicationCopies
++	{
++		RecordCopies<CSVertexDeformationVertex> vertices;
++		RecordCopies<CSVertexDeformationContact> contacts;
++	};
++
++	template <class T>
++	std::shared_ptr<const std::vector<T>> CopyRecords(RecordCopies<T>& a_copies, const T* a_records, uint32_t a_count)
++	{
++		auto& copy = a_copies[a_records];
++		if (!copy || copy->size() != a_count)
++			copy = std::make_shared<const std::vector<T>>(a_records, a_records + a_count);
++		return copy;
++	}
++
++	struct Provider
++	{
++		CSVertexDeformationRenderFrame callback = nullptr;
++		void* userData = nullptr;
++		std::shared_ptr<const Publication> publication;
++		std::shared_ptr<const BufferViews> views;
++		// A publishing worker can retain this cache without owning GPU references.
++		std::shared_ptr<const SurfaceCache> surfaces;
++		uint64_t published = 0;
++		uint64_t sampled = 0;
++		bool retiring = false;
++		bool runningCallback = false;
++	};
++
++	struct RetiredPublication
++	{
++		std::shared_ptr<const Publication> publication;
++		std::shared_ptr<const BufferViews> views;
++	};
++
++	struct Registry
++	{
++		std::mutex mutex;
++		std::condition_variable callbackDone;
++		std::map<CSVertexDeformationProvider, std::shared_ptr<Provider>> providers;
++		std::vector<RetiredPublication> retired;
++		winrt::com_ptr<ID3D11Device> device;
++		std::thread::id renderThread;
++		std::optional<uint64_t> lastRenderFrame;
++		CSVertexDeformationProvider nextProvider = 1;
++		bool ready = false;
++		bool gpuSupported = false;
++		bool singleThreadedDevice = false;
++	};
++
++	Registry registry;
++	thread_local bool inProviderCallback = false;
++
++	void RetirePublication(Provider& a_provider)
++	{
++		if (a_provider.views && registry.singleThreadedDevice && registry.renderThread != std::this_thread::get_id()) {
++			auto& retired = registry.retired.emplace_back();
++			retired.publication = std::move(a_provider.publication);
++			retired.views = std::move(a_provider.views);
++		} else {
++			a_provider.publication.reset();
++			a_provider.views.reset();
++		}
++		a_provider.surfaces.reset();
++	}
++
++	BufferView CreateBufferView(ID3D11Device* a_device, ID3D11Buffer* a_buffer, uint32_t a_stride)
++	{
++		winrt::com_ptr<ID3D11Device> owner;
++		a_buffer->GetDevice(owner.put());
++		if (owner.get() != a_device)
++			return {};
++
++		D3D11_BUFFER_DESC desc{};
++		a_buffer->GetDesc(&desc);
++		if (!(desc.BindFlags & D3D11_BIND_SHADER_RESOURCE) || !(desc.MiscFlags & D3D11_RESOURCE_MISC_BUFFER_STRUCTURED) ||
++			desc.StructureByteStride != a_stride || desc.ByteWidth % a_stride != 0)
++			return {};
++
++		BufferView result{ a_stride, desc.ByteWidth / a_stride, {} };
++		const auto view = SoftBodyProviders::ViewOfRecords(result.count);
++		if (FAILED(a_device->CreateShaderResourceView(a_buffer, &view, result.view.put())))
++			return {};
++		Util::SetResourceName(result.view.get(), "SoftBody::Provider Records SRV");
++		return result;
++	}
++
++	struct PublicationViews
++	{
++		ID3D11Device* device;
++		const BufferViews* previous;
++		BufferViews current;
++
++		winrt::com_ptr<ID3D11ShaderResourceView> Get(ID3D11Buffer* a_buffer, uint32_t a_stride, uint32_t a_first, uint32_t a_count)
++		{
++			auto it = current.find(a_buffer);
++			if (it == current.end()) {
++				BufferView view{};
++				if (previous) {
++					if (const auto old = previous->find(a_buffer); old != previous->end())
++						view = old->second;
++				}
++				if (!view.view)
++					view = CreateBufferView(device, a_buffer, a_stride);
++				it = current.emplace(a_buffer, std::move(view)).first;
++			}
++			const auto& view = it->second;
++			if (view.stride != a_stride || static_cast<uint64_t>(a_first) + a_count > view.count)
++				return {};
++			return view.view;
++		}
++	};
++
++	CSVertexDeformationResult CopyShape(const CSVertexDeformationShape& a_input, Shape& a_shape, PublicationViews& a_views, PublicationCopies& a_copies)
++	{
++		const bool rest = (a_input.flags & CS_VERTEX_DEFORMATION_SHAPE_REST) != 0;
++		const uint32_t count = a_input.vertex_count;
++		if (a_input.layer_of) {
++			if (!count || a_input.layer_of == a_input.geometry)
++				return CS_VERTEX_DEFORMATION_INVALID_ARGUMENT;
++			a_shape.geometry = a_input.geometry;
++			a_shape.vertexBuffer = a_input.vertex_buffer;
++			a_shape.layerOf = a_input.layer_of;
++			a_shape.vertexCount = count;
++			return CS_VERTEX_DEFORMATION_OK;
++		}
++		if (!count || count > UINT32_MAX / sizeof(CSVertexDeformationVertex) ||
++			(!a_input.gpu_vertices && (a_input.gpu_contacts || a_input.first_vertex)) || (!a_input.gpu_contacts && a_input.first_contact) ||
++			(a_input.gpu_vertices && (a_input.vertices || a_input.contacts)) ||
++			(rest && (a_input.vertices || a_input.gpu_vertices || a_input.contacts)) || (!rest && !a_input.vertices && !a_input.gpu_vertices))
++			return CS_VERTEX_DEFORMATION_INVALID_ARGUMENT;
++
++		a_shape.geometry = a_input.geometry;
++		a_shape.vertexBuffer = a_input.vertex_buffer;
++		a_shape.generation = a_input.generation;
++		a_shape.vertexCount = count;
++		a_shape.firstVertex = a_input.first_vertex;
++		a_shape.firstContact = a_input.first_contact;
++		a_shape.rest = rest;
++
++		if (a_input.gpu_vertices) {
++			if (!a_views.device)
++				return CS_VERTEX_DEFORMATION_NOT_READY;
++			a_shape.vertexView = a_views.Get(a_input.gpu_vertices, sizeof(CSVertexDeformationVertex), a_input.first_vertex, count);
++			if (a_input.gpu_contacts)
++				a_shape.contactView = a_views.Get(a_input.gpu_contacts, sizeof(uint32_t), a_input.first_contact, count);
++			if (!a_shape.vertexView || (a_input.gpu_contacts && !a_shape.contactView))
++				return CS_VERTEX_DEFORMATION_INVALID_ARGUMENT;
++		}
++		if (a_input.vertices)
++			a_shape.vertices = CopyRecords(a_copies.vertices, a_input.vertices, count);
++		if (a_input.contacts)
++			a_shape.contacts = CopyRecords(a_copies.contacts, a_input.contacts, count);
++		return CS_VERTEX_DEFORMATION_OK;
++	}
++
++	// Each layer names a shape of its own in the same publication, with the same vertex count
++	bool LayersResolve(const Publication& a_publication)
++	{
++		std::unordered_map<const void*, const Shape*> byGeometry;
++		for (const auto& shape : a_publication.shapes)
++			byGeometry.emplace(shape.geometry, &shape);
++		return std::ranges::all_of(a_publication.shapes, [&](const Shape& a_shape) {
++			if (!a_shape.layerOf)
++				return true;
++			const auto base = byGeometry.find(a_shape.layerOf);
++			return base != byGeometry.end() && !base->second->layerOf && base->second->vertexCount == a_shape.vertexCount;
++		});
++	}
++
++	bool ReuseSurface(Shape& a_shape, const SurfaceCache* a_previous)
++	{
++		if (!a_previous)
++			return false;
++		const auto found = a_previous->find(a_shape.geometry);
++		if (found == a_previous->end() || found->second.generation != a_shape.generation ||
++			found->second.records->size() != a_shape.vertexCount)
++			return false;
++		a_shape.surfaces = found->second.records;
++		return true;
++	}
++
++	CSVertexDeformationResult CS_VERTEX_DEFORMATION_CALL RegisterProvider(const CSVertexDeformationProviderDesc* a_desc, CSVertexDeformationProvider* a_provider) noexcept
++	try {
++		if (!a_desc || a_desc->struct_size < sizeof(*a_desc) || a_desc->reserved || !a_provider)
++			return CS_VERTEX_DEFORMATION_INVALID_ARGUMENT;
++
++		auto provider = std::make_shared<Provider>();
++		provider->callback = a_desc->render_frame;
++		provider->userData = a_desc->user_data;
++		std::lock_guard lock(registry.mutex);
++		if (!registry.nextProvider)
++			return CS_VERTEX_DEFORMATION_ERROR;
++		const auto handle = registry.nextProvider;
++		registry.providers.emplace(handle, std::move(provider));
++		++registry.nextProvider;
++		*a_provider = handle;
++		return CS_VERTEX_DEFORMATION_OK;
++	} catch (...) {
++		return CS_VERTEX_DEFORMATION_ERROR;
++	}
++
++	CSVertexDeformationResult CS_VERTEX_DEFORMATION_CALL PublishFrame(CSVertexDeformationProvider a_provider, const CSVertexDeformationFrame* a_frame) noexcept
++	try {
++		if (!a_frame || a_frame->struct_size < sizeof(*a_frame) || !a_frame->serial || (a_frame->shape_count && !a_frame->shapes))
++			return CS_VERTEX_DEFORMATION_INVALID_ARGUMENT;
++		// Shapes of the first layout end before layer_of
++		const uint32_t stride = a_frame->shape_count ? a_frame->shapes->struct_size : CS_VERTEX_DEFORMATION_SHAPE_SIZE_1;
++		if (stride != CS_VERTEX_DEFORMATION_SHAPE_SIZE_1 && (stride != sizeof(CSVertexDeformationShape) || !(kCapabilities & CS_VERTEX_DEFORMATION_CAPABILITY_LAYERS)))
++			return CS_VERTEX_DEFORMATION_INVALID_ARGUMENT;
++
++		std::shared_ptr<Provider> provider;
++		std::shared_ptr<const BufferViews> previousViews;
++		std::shared_ptr<const SurfaceCache> previousSurfaces;
++		winrt::com_ptr<ID3D11Device> device;
++		{
++			std::lock_guard lock(registry.mutex);
++			const auto it = registry.providers.find(a_provider);
++			if (it == registry.providers.end() || it->second->retiring)
++				return CS_VERTEX_DEFORMATION_UNKNOWN_PROVIDER;
++			provider = it->second;
++			if (a_frame->serial <= provider->published)
++				return CS_VERTEX_DEFORMATION_STALE_SERIAL;
++			previousSurfaces = provider->surfaces;
++			if (registry.ready && registry.gpuSupported && (!registry.singleThreadedDevice || registry.renderThread == std::this_thread::get_id())) {
++				device = registry.device;
++				previousViews = provider->views;
++			}
++		}
++
++		auto publication = std::make_shared<Publication>();
++		publication->provider = a_provider;
++		publication->serial = a_frame->serial;
++		publication->namesLayers = stride == sizeof(CSVertexDeformationShape);
++		publication->shapes.reserve(a_frame->shape_count);
++		PublicationViews views{ device.get(), previousViews.get(), {} };
++		PublicationCopies copies;
++		std::unordered_set<const void*> seen;
++		size_t surfaceCount = 0;
++		size_t reusedSurfaces = 0;
++		for (uint32_t i = 0; i < a_frame->shape_count; ++i) {
++			CSVertexDeformationShape input{};
++			std::memcpy(&input, reinterpret_cast<const std::byte*>(a_frame->shapes) + static_cast<size_t>(i) * stride, stride);
++			if (input.struct_size != stride || !input.geometry || (input.flags & ~CS_VERTEX_DEFORMATION_SHAPE_REST))
++				return CS_VERTEX_DEFORMATION_INVALID_ARGUMENT;
++			if (!seen.insert(input.geometry).second)
++				continue;
++			auto& shape = publication->shapes.emplace_back();
++			const auto result = CopyShape(input, shape, views, copies);
++			if (result != CS_VERTEX_DEFORMATION_OK)
++				return result;
++			if (input.surfaces && !shape.layerOf) {
++				++surfaceCount;
++				if (ReuseSurface(shape, previousSurfaces.get()))
++					++reusedSurfaces;
++				else
++					shape.surfaces = std::make_shared<const SurfaceRecords>(input.surfaces, input.surfaces + shape.vertexCount);
++			}
++		}
++		if (!LayersResolve(*publication))
++			return CS_VERTEX_DEFORMATION_INVALID_ARGUMENT;
++
++		std::shared_ptr<const BufferViews> publishedViews;
++		if (!views.current.empty())
++			publishedViews = std::make_shared<BufferViews>(std::move(views.current));
++		std::shared_ptr<const SurfaceCache> publishedSurfaces;
++		if (previousSurfaces && reusedSurfaces == surfaceCount && previousSurfaces->size() == surfaceCount) {
++			publishedSurfaces = previousSurfaces;
++		} else if (surfaceCount) {
++			auto surfaces = std::make_shared<SurfaceCache>();
++			surfaces->reserve(surfaceCount);
++			for (const auto& shape : publication->shapes) {
++				if (shape.surfaces)
++					surfaces->emplace(shape.geometry, SurfaceEntry{ shape.generation, shape.surfaces });
++			}
++			publishedSurfaces = std::move(surfaces);
++		}
++
++		std::lock_guard lock(registry.mutex);
++		if (provider->retiring)
++			return CS_VERTEX_DEFORMATION_UNKNOWN_PROVIDER;
++		if (publication->serial <= provider->published)
++			return CS_VERTEX_DEFORMATION_STALE_SERIAL;
++		if (publishedViews && (!registry.ready || registry.device.get() != device.get()))
++			return CS_VERTEX_DEFORMATION_NOT_READY;
++		RetirePublication(*provider);
++		provider->published = publication->serial;
++		provider->publication = std::move(publication);
++		provider->views = std::move(publishedViews);
++		provider->surfaces = std::move(publishedSurfaces);
++		return CS_VERTEX_DEFORMATION_OK;
++	} catch (...) {
++		return CS_VERTEX_DEFORMATION_ERROR;
++	}
++
++	CSVertexDeformationResult CS_VERTEX_DEFORMATION_CALL GetStatus(CSVertexDeformationProvider a_provider, CSVertexDeformationStatus* a_status) noexcept
++	try {
++		if (!a_status || a_status->struct_size < sizeof(*a_status))
++			return CS_VERTEX_DEFORMATION_INVALID_ARGUMENT;
++
++		std::lock_guard lock(registry.mutex);
++		const auto it = registry.providers.find(a_provider);
++		if (it == registry.providers.end() || it->second->retiring)
++			return CS_VERTEX_DEFORMATION_UNKNOWN_PROVIDER;
++		*a_status = {
++			sizeof(*a_status), registry.ready, registry.ready && registry.gpuSupported, kCapabilities,
++			it->second->published, it->second->sampled
++		};
++		return CS_VERTEX_DEFORMATION_OK;
++	} catch (...) {
++		return CS_VERTEX_DEFORMATION_ERROR;
++	}
++
++	CSVertexDeformationResult CS_VERTEX_DEFORMATION_CALL UnregisterProvider(CSVertexDeformationProvider a_provider) noexcept
++	try {
++		if (inProviderCallback)
++			return CS_VERTEX_DEFORMATION_IN_CALLBACK;
++
++		std::unique_lock lock(registry.mutex);
++		const auto it = registry.providers.find(a_provider);
++		if (it == registry.providers.end())
++			return CS_VERTEX_DEFORMATION_UNKNOWN_PROVIDER;
++		const auto provider = it->second;
++		provider->retiring = true;
++		registry.callbackDone.wait(lock, [&provider] { return !provider->runningCallback; });
++		RetirePublication(*provider);
++		registry.providers.erase(a_provider);
++		return CS_VERTEX_DEFORMATION_OK;
++	} catch (...) {
++		return CS_VERTEX_DEFORMATION_ERROR;
++	}
++
++	constexpr CSVertexDeformationAPI api{
++		sizeof(CSVertexDeformationAPI), CS_VERTEX_DEFORMATION_VERSION, RegisterProvider, PublishFrame, GetStatus, UnregisterProvider
++	};
++}
++
++extern "C" const CSVertexDeformationAPI* CS_VERTEX_DEFORMATION_CALL CS_GetVertexDeformationAPI(uint32_t a_requestedVersion)
++{
++	return a_requestedVersion == api.version ? &api : nullptr;
++}
++
++D3D11_SHADER_RESOURCE_VIEW_DESC SoftBodyProviders::ViewOfRecords(uint32_t a_count)
++{
++	D3D11_SHADER_RESOURCE_VIEW_DESC view{};
++	view.Format = DXGI_FORMAT_UNKNOWN;
++	view.ViewDimension = D3D11_SRV_DIMENSION_BUFFEREX;
++	view.BufferEx.NumElements = a_count;
++	return view;
++}
++
++void SoftBodyProviders::SetReady(ID3D11Device* a_device, bool a_ready)
++{
++	// GPU references queued by other threads on a single-threaded device are released here.
++	std::vector<RetiredPublication> retired;
++	std::lock_guard lock(registry.mutex);
++	registry.renderThread = std::this_thread::get_id();
++	retired.swap(registry.retired);
++	if (registry.device.get() != a_device) {
++		for (const auto& [id, provider] : registry.providers) {
++			if (provider->views)
++				RetirePublication(*provider);
++		}
++		registry.device.copy_from(a_device);
++		registry.gpuSupported = a_device && a_device->GetFeatureLevel() >= D3D_FEATURE_LEVEL_11_0;
++		registry.singleThreadedDevice = a_device && (a_device->GetCreationFlags() & D3D11_CREATE_DEVICE_SINGLETHREADED);
++		registry.lastRenderFrame.reset();
++	}
++	registry.ready = a_ready;
++}
++
++void SoftBodyProviders::RunCallbacks(uint64_t a_renderFrame, ID3D11DeviceContext* a_context)
++{
++	std::vector<std::pair<CSVertexDeformationProvider, std::shared_ptr<Provider>>> callbacks;
++	{
++		std::lock_guard lock(registry.mutex);
++		if (!registry.ready || !a_context || registry.lastRenderFrame == a_renderFrame)
++			return;
++		registry.lastRenderFrame = a_renderFrame;
++		for (const auto& [id, provider] : registry.providers) {
++			if (provider->callback && !provider->retiring)
++				callbacks.emplace_back(id, provider);
++		}
++	}
++
++	for (const auto& [id, provider] : callbacks) {
++		{
++			std::lock_guard lock(registry.mutex);
++			if (provider->retiring)
++				continue;
++			provider->runningCallback = true;
++		}
++		inProviderCallback = true;
++		bool failed = false;
++		try {
++			provider->callback(id, a_renderFrame, a_context, provider->userData);
++		} catch (...) {
++			failed = true;
++		}
++		inProviderCallback = false;
++		{
++			std::lock_guard lock(registry.mutex);
++			provider->runningCallback = false;
++		}
++		registry.callbackDone.notify_all();
++		if (failed)
++			SKSE::log::error("[Soft Body] Vertex deformation provider {} threw from its render callback", id);
++	}
++}
++
++std::vector<std::shared_ptr<const Publication>> SoftBodyProviders::Snapshot()
++{
++	std::vector<std::shared_ptr<const Publication>> publications;
++	std::lock_guard lock(registry.mutex);
++	if (!registry.ready)
++		return publications;
++	publications.reserve(registry.providers.size());
++	for (const auto& [id, provider] : registry.providers) {
++		if (provider->publication && !provider->retiring) {
++			publications.push_back(provider->publication);
++			provider->sampled = provider->publication->serial;
++		}
++	}
++	return publications;
++}
+diff --git a/src/Features/SoftBodyProviders.h b/src/Features/SoftBodyProviders.h
+new file mode 100644
+index 000000000..35496b364
+--- /dev/null
++++ b/src/Features/SoftBodyProviders.h
+@@ -0,0 +1,50 @@
++#pragma once
++
++#include <d3d11.h>
++#include <memory>
++#include <vector>
++#include <winrt/base.h>
++
++#include "CSVertexDeformationAPI.h"
++
++namespace SoftBodyProviders
++{
++	using SurfaceRecords = std::vector<CSVertexDeformationSurface>;
++	using VertexRecords = std::vector<CSVertexDeformationVertex>;
++	using ContactRecords = std::vector<CSVertexDeformationContact>;
++
++	struct Shape
++	{
++		const void* geometry = nullptr;
++		const void* vertexBuffer = nullptr;
++		// The geometry of the shape of the same publication this one is a layer of; a layer holds no records
++		const void* layerOf = nullptr;
++		uint32_t generation = 0;
++		uint32_t vertexCount = 0;
++		uint32_t firstVertex = 0;
++		uint32_t firstContact = 0;
++		bool rest = false;
++		// Shapes of one publication given the same records, such as layers drawn over a body, share one copy.
++		std::shared_ptr<const VertexRecords> vertices;
++		std::shared_ptr<const ContactRecords> contacts;
++		std::shared_ptr<const SurfaceRecords> surfaces;
++		winrt::com_ptr<ID3D11ShaderResourceView> vertexView;
++		winrt::com_ptr<ID3D11ShaderResourceView> contactView;
++	};
++
++	struct Publication
++	{
++		uint64_t provider = 0;
++		uint64_t serial = 0;
++		// Published at the full shape size: the provider names its layers, and a shape it did not publish is not one
++		bool namesLayers = false;
++		std::vector<Shape> shapes;
++	};
++
++	D3D11_SHADER_RESOURCE_VIEW_DESC ViewOfRecords(uint32_t a_count);
++
++	// These are called by the renderer in order on its render thread.
++	void SetReady(ID3D11Device* a_device, bool a_ready);
++	void RunCallbacks(uint64_t a_renderFrame, ID3D11DeviceContext* a_context);
++	std::vector<std::shared_ptr<const Publication>> Snapshot();
++}
+diff --git a/src/Globals.cpp b/src/Globals.cpp
+index d4aed2786..8fd9a5628 100644
+--- a/src/Globals.cpp
++++ b/src/Globals.cpp
+@@ -37,6 +37,7 @@
+ #include "Features/Skin.h"
+ #include "Features/SkySync.h"
+ #include "Features/Skylighting.h"
++#include "Features/SoftBody.h"
+ #include "Features/SubsurfaceScattering.h"
+ #include "Features/TerrainBlending.h"
+ #include "Features/TerrainHelper.h"
+@@ -92,6 +93,7 @@ namespace globals
+ 		Skylighting skylighting{};
+ 		TerrainVariation terrainVariation{};
+ 		SkySync skySync{};
++		SoftBody softBody{};
+ 		SubsurfaceScattering subsurfaceScattering{};
+ 		TerrainBlending terrainBlending{};
+ 		TerrainHelper terrainHelper{};
+diff --git a/src/Globals.h b/src/Globals.h
+index db00d39c1..39883e1ff 100644
+--- a/src/Globals.h
++++ b/src/Globals.h
+@@ -25,6 +25,7 @@ struct ScreenSpaceShadows;
+ struct Skylighting;
+ struct TerrainVariation;
+ struct SkySync;
++struct SoftBody;
+ struct SubsurfaceScattering;
+ struct TerrainBlending;
+ struct TerrainHelper;
+@@ -126,6 +127,7 @@ namespace globals
+ 		extern Skylighting skylighting;
+ 		extern TerrainVariation terrainVariation;
+ 		extern SkySync skySync;
++		extern SoftBody softBody;
+ 		extern SubsurfaceScattering subsurfaceScattering;
+ 		extern TerrainBlending terrainBlending;
+ 		extern TerrainHelper terrainHelper;
+diff --git a/src/Profiler.h b/src/Profiler.h
+index 33d11a7fa..7d6167ade 100644
+--- a/src/Profiler.h
++++ b/src/Profiler.h
+@@ -136,6 +136,20 @@ public:
+ 	/** @brief Ends the current timing pass and records the CPU/GPU timestamps. */
+ 	void EndPass();
+ 
++	/** @brief Times a pass for the lifetime of the object. */
++	class ScopedPass
++	{
++	public:
++		ScopedPass(Profiler& a_profiler, std::string_view a_name) :
++			profiler(a_profiler) { profiler.BeginPass(a_name); }
++		~ScopedPass() { profiler.EndPass(); }
++		ScopedPass(const ScopedPass&) = delete;
++		ScopedPass& operator=(const ScopedPass&) = delete;
++
++	private:
++		Profiler& profiler;
++	};
++
+ 	/**
+ 	 * @brief Records a zero sample for a pass skipped on purpose this frame, so its row reads 0 instead of its last cost.
+ 	 * @param name Pass identifier, as given to BeginPass. Ignored if that pass began this frame or has no row yet.
+diff --git a/src/ShaderCache.cpp b/src/ShaderCache.cpp
+index 9fc90b79d..caccab507 100644
+--- a/src/ShaderCache.cpp
++++ b/src/ShaderCache.cpp
+@@ -22,6 +22,7 @@
+ #include "Features/DynamicCubemaps.h"
+ #include "Features/ExtendedMaterials.h"
+ #include "Features/RenderDoc.h"
++#include "Features/SoftBody.h"
+ #include "Features/TreeWind.h"
+ #include "Features/VolumetricLighting.h"
+ 
+@@ -206,6 +207,9 @@ namespace SIE
+ 				defines[lastIndex++] = { "PBR_MATO", nullptr };
+ 				defines[lastIndex++] = { "GLINT", nullptr };
+ 			}
++			if ((descriptor & static_cast<uint32_t>(ShaderCache::LightingShaderFlags::SoftBody)) != 0) {
++				defines[lastIndex++] = { globals::features::softBody.GetShaderDefineName().data(), nullptr };
++			}
+ 
+ 			for (auto* feature : Feature::GetFeatureList()) {
+ 				if (feature->loaded && feature->HasShaderDefine(RE::BSShader::Type::Lighting)) {
+@@ -541,6 +545,10 @@ namespace SIE
+ 				defines[lastIndex++] = { "DEFERRED", nullptr };
+ 			}
+ 
++			if (descriptor & static_cast<uint32_t>(ShaderCache::EffectShaderFlags::SoftBody)) {
++				defines[lastIndex++] = { globals::features::softBody.GetShaderDefineName().data(), nullptr };
++			}
++
+ 			for (auto* feature : Feature::GetFeatureList()) {
+ 				if (feature->loaded && feature->HasShaderDefine(RE::BSShader::Type::Effect)) {
+ 					defines[lastIndex++] = { feature->GetShaderDefineName().data(), nullptr };
+@@ -796,6 +804,12 @@ namespace SIE
+ 			if (globals::features::treeWind.loaded && globals::features::treeWind.HasShaderDefine(RE::BSShader::Type::Utility)) {
+ 				defines[lastIndex++] = { globals::features::treeWind.GetShaderDefineName().data(), nullptr };
+ 			}
++			if (descriptor & static_cast<uint32_t>(ShaderCache::UtilityShaderFlags::SoftBody)) {
++				defines[lastIndex++] = { globals::features::softBody.GetShaderDefineName().data(), nullptr };
++				if (::SoftBody::CanCurveUtility(descriptor)) {
++					defines[lastIndex++] = { "SOFT_BODY_UTILITY_CURVE", nullptr };
++				}
++			}
+ 			// LOD land's depth pass snaps to the LAND heights as its Lighting pass does.
+ 			if ((descriptor & static_cast<uint32_t>(LodLandscape)) && globals::features::extendedMaterials.loaded && globals::features::extendedMaterials.TerrainVTActive()) {
+ 				defines[lastIndex++] = { "EM_TERRAIN_VT", nullptr };
+@@ -2928,8 +2942,8 @@ namespace SIE
+ 		StandaloneShaderClass shaderClass,
+ 		StandaloneShaderReadyCallback onReady)
+ 	{
+-		static constexpr std::array kProfiles{ "vs_5_0", "ps_5_0", "cs_5_0" };
+-		static_assert(static_cast<size_t>(StandaloneShaderClass::Compute) + 1 == kProfiles.size());
++		static constexpr std::array kProfiles{ "vs_5_0", "ps_5_0", "cs_5_0", "hs_5_0", "ds_5_0" };
++		static_assert(static_cast<size_t>(StandaloneShaderClass::Domain) + 1 == kProfiles.size());
+ 		standalonePending.fetch_add(1, std::memory_order_relaxed);
+ 		compilationSet.EnqueueAux(
+ 			[this, sourcePath = std::move(sourcePath), entryPoint = std::move(entryPoint), defines = std::move(defines),
+diff --git a/src/ShaderCache.h b/src/ShaderCache.h
+index feafed373..2bc5c5974 100644
+--- a/src/ShaderCache.h
++++ b/src/ShaderCache.h
+@@ -567,7 +567,9 @@ namespace SIE
+ 		{
+ 			Vertex,
+ 			Pixel,
+-			Compute
++			Compute,
++			Hull,
++			Domain
+ 		};
+ 
+ 		/// Same contract as ComputeShaderReadyCallback, but for any shader class;
+@@ -617,6 +619,16 @@ namespace SIE
+ 		static std::string GetDefinesString(const RE::BSShader& shader, uint32_t descriptor);
+ 		/** @brief Returns the engine and feature defines for compiling a matching shader technique. */
+ 		static std::vector<std::pair<const char*, const char*>> GetTechniqueDefines(const RE::BSShader& shader, uint32_t descriptor);
++		/** @brief GetTechniqueDefines with an empty value for valueless defines, as Util::CompileShader takes them. */
++		static std::vector<std::pair<const char*, const char*>> GetDefinePairs(const RE::BSShader& shader, uint32_t descriptor)
++		{
++			auto defines = GetTechniqueDefines(shader, descriptor);
++			for (auto& define : defines) {
++				if (!define.second)
++					define.second = "";
++			}
++			return defines;
++		}
+ 
+ 		uint64_t GetCachedHitTasks();
+ 		uint64_t GetCompletedTasks();
+@@ -754,6 +766,7 @@ namespace SIE
+ 			Deferred = 1 << 4,
+ 			LandscapeSeams = 1 << 5,  // Runtime pixel bit: stripped from lookups, read by Lighting.hlsl
+ 			PbrMato = 1 << 6,         // Pixel descriptor only; raw techniques carry a shadow light count here.
++			SoftBody = 1 << 7,        // Per-draw variant for the shapes a soft body plugin publishes
+ 			// Community Shaders end
+ 			Specular = 1 << 9,
+ 			SoftLighting = 1 << 10,
+@@ -885,7 +898,8 @@ namespace SIE
+ 			SkyObject = 1 << 24,
+ 			MsnSpuSkinned = 1 << 25,
+ 			MotionVectorsNormals = 1 << 26,
+-			Deferred = 1 << 27
++			Deferred = 1 << 27,
++			SoftBody = 1 << 29,
+ 		};
+ 
+ 		enum class UtilityShaderFlags : uint64_t
+@@ -921,6 +935,7 @@ namespace SIE
+ 			LocalMapFogOfWar = 1 << 28,
+ 			OpaqueEffect = 1 << 29,
+ 			TruePbr = 1 << 30,
++			SoftBody = 1u << 31,
+ 		};
+ 
+ 		// Shader blocking data for developer mode
+diff --git a/src/State.cpp b/src/State.cpp
+index 5a406f770..62fc18972 100644
+--- a/src/State.cpp
++++ b/src/State.cpp
+@@ -32,6 +32,7 @@
+ #include "Features/Skin.h"
+ #include "Features/SkySync.h"
+ #include "Features/Skylighting.h"
++#include "Features/SoftBody.h"
+ #include "Features/TerrainBlending.h"
+ #include "Features/TerrainHelper.h"
+ #include "Features/TreeWind.h"
+@@ -232,6 +233,9 @@ void State::Draw(bool a_isCompute)
+ 			globals::features::treeWind.SetShaderResources(context);
+ 		}
+ 
++		if (globals::features::softBody.loaded && !a_isCompute)
++			globals::features::softBody.PreDraw();
++
+ 		if (globals::features::extendedMaterials.loaded) {
+ 			ZoneScopedN("ExtendedMaterials::PrepareHeightPyramids");
+ 			globals::features::extendedMaterials.PrepareHeightPyramids(context);
+@@ -275,6 +279,37 @@ void State::Draw(bool a_isCompute)
+ 	}
+ }
+ 
++bool State::BeginTessellation(ID3D11HullShader* a_hull, ID3D11DomainShader* a_domain, ID3D11Buffer* a_constants)
++{
++	auto* context = globals::d3d::context;
++	D3D11_PRIMITIVE_TOPOLOGY topology;
++	context->IAGetPrimitiveTopology(&topology);
++	if (topology != D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST)
++		return false;
++
++	context->HSSetShader(a_hull, nullptr, 0);
++	context->DSSetShader(a_domain, nullptr, 0);
++	context->HSSetConstantBuffers(0, 1, &a_constants);
++	context->DSSetConstantBuffers(0, 1, &a_constants);
++	// A hull shader only accepts patches. The vertex and index buffers are unchanged: each triangle of the list is read as one patch.
++	context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_3_CONTROL_POINT_PATCHLIST);
++	tessellating = true;
++	return true;
++}
++
++void State::EndTessellation()
++{
++	if (!tessellating)
++		return;
++	// The engine never binds a hull or domain shader, so it would not clear them for its next draw.
++	// BeginTessellation only replaced a triangle list.
++	auto* context = globals::d3d::context;
++	context->HSSetShader(nullptr, nullptr, 0);
++	context->DSSetShader(nullptr, nullptr, 0);
++	context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
++	tessellating = false;
++}
++
+ void State::Debug()
+ {
+ 	auto lock = Lock();
+diff --git a/src/State.h b/src/State.h
+index 923b7d485..5aca79b86 100644
+--- a/src/State.h
++++ b/src/State.h
+@@ -91,6 +91,18 @@ public:
+ 	 * @param a_isCompute True when the engine is setting up a compute dispatch rather than a draw.
+ 	 */
+ 	void Draw(bool a_isCompute);
++
++	/**
++	 * @brief Sends the coming draw through a hull and domain shader. Call it while the draw is being set up
++	 * (a feature's PreDraw); every draw until EndTessellation goes through the stages.
++	 * @param a_constants Bound to b0 of both stages.
++	 * @return False, with nothing bound, unless the draw is a triangle list: only that becomes 3-point patches.
++	 */
++	bool BeginTessellation(ID3D11HullShader* a_hull, ID3D11DomainShader* a_domain, ID3D11Buffer* a_constants);
++	/** @brief Unbinds the stages BeginTessellation bound and gives the draws back their triangle list. */
++	void EndTessellation();
++	bool IsTessellating() const { return tessellating; }
++
+ 	/** @brief Accumulates per-shader-type draw call counts and frame timing for the performance overlay. */
+ 	void Debug();
+ 	/** @brief Queue loading menu edges without touching render resources. */
+@@ -701,6 +713,8 @@ private:
+ 	bool postProcessingFallback = false;
+ 	inline static SharedDataCB sharedData{};
+ 	uint historyResetFrame = UINT_MAX;
++	/// Hull and domain stages are bound for the current draw (BeginTessellation).
++	bool tessellating = false;
+ 	winrt::com_ptr<ID3DUserDefinedAnnotation> pPerf;
+ 	std::mutex statsMutex;
+ };
+diff --git a/src/Utils/AsyncShaderSet.cpp b/src/Utils/AsyncShaderSet.cpp
+index a9b6226c5..9e03e7a57 100644
+--- a/src/Utils/AsyncShaderSet.cpp
++++ b/src/Utils/AsyncShaderSet.cpp
+@@ -6,7 +6,7 @@ namespace Util
+ {
+ 	void AsyncShaderSet::Enqueue(std::wstring a_path, std::string a_entry, Defines a_defines, Stage a_stage, Assign a_assign)
+ 	{
+-		static_assert(static_cast<int>(Stage::Compute) == static_cast<int>(SIE::ShaderCache::StandaloneShaderClass::Compute));
++		static_assert(static_cast<int>(Stage::Domain) == static_cast<int>(SIE::ShaderCache::StandaloneShaderClass::Domain));
+ 		++outstanding;
+ 		uint32_t generation;
+ 		{
+diff --git a/src/Utils/AsyncShaderSet.h b/src/Utils/AsyncShaderSet.h
+index 9d1304a78..b7c3535cd 100644
+--- a/src/Utils/AsyncShaderSet.h
++++ b/src/Utils/AsyncShaderSet.h
+@@ -46,7 +46,9 @@ namespace Util
+ 		{
+ 			Vertex,
+ 			Pixel,
+-			Compute
++			Compute,
++			Hull,
++			Domain
+ 		};
+ 
+ 		template <class T>
+@@ -56,8 +58,12 @@ namespace Util
+ 				return Stage::Vertex;
+ 			else if constexpr (std::is_same_v<T, ID3D11PixelShader>)
+ 				return Stage::Pixel;
++			else if constexpr (std::is_same_v<T, ID3D11HullShader>)
++				return Stage::Hull;
++			else if constexpr (std::is_same_v<T, ID3D11DomainShader>)
++				return Stage::Domain;
+ 			else {
+-				static_assert(std::is_same_v<T, ID3D11ComputeShader>, "AsyncShaderSet compiles vertex, pixel and compute shaders");
++				static_assert(std::is_same_v<T, ID3D11ComputeShader>, "AsyncShaderSet compiles vertex, pixel, hull, domain and compute shaders");
+ 				return Stage::Compute;
+ 			}
+ 		}
+diff --git a/src/Utils/BufferRangeAllocator.h b/src/Utils/BufferRangeAllocator.h
+new file mode 100644
+index 000000000..576819ad1
+--- /dev/null
++++ b/src/Utils/BufferRangeAllocator.h
+@@ -0,0 +1,92 @@
++#pragma once
++
++#include <cstdint>
++#include <iterator>
++#include <map>
++#include <set>
++#include <utility>
++
++namespace Util
++{
++	/** @brief Best-fit allocator for element ranges of one shared GPU buffer. */
++	class BufferRangeAllocator
++	{
++	public:
++		/** @brief Returns the offset of the smallest free range that fits `count` elements, or UINT32_MAX when none fits. */
++		uint32_t Allocate(uint32_t count)
++		{
++			const auto fit = rangesBySize.lower_bound({ count, 0 });
++			if (fit == rangesBySize.end())
++				return UINT32_MAX;
++
++			const auto [available, offset] = *fit;
++			Erase(freeRanges.find(offset));
++			if (available > count)
++				Insert(offset + count, available - count);
++			return offset;
++		}
++
++		/** @brief Grows the range at `offset` to `newCount` in place when the elements after it are free. */
++		bool TryExtend(uint32_t offset, uint32_t count, uint32_t newCount)
++		{
++			const auto next = freeRanges.find(offset + count);
++			if (next == freeRanges.end() || next->second < newCount - count)
++				return false;
++			const uint32_t remaining = next->second - (newCount - count);
++			Erase(next);
++			if (remaining)
++				Insert(offset + newCount, remaining);
++			return true;
++		}
++
++		/** @brief Returns a range to the free list, merging it with free neighbours. */
++		void Free(uint32_t offset, uint32_t count)
++		{
++			if (!count)
++				return;
++
++			auto next = freeRanges.lower_bound(offset);
++			if (next != freeRanges.begin()) {
++				if (const auto previous = std::prev(next); previous->first + previous->second == offset) {
++					offset = previous->first;
++					count += previous->second;
++					Erase(previous);
++				}
++			}
++
++			if (next != freeRanges.end() && offset + count == next->first) {
++				count += next->second;
++				Erase(next);
++			}
++			Insert(offset, count);
++		}
++
++		/** @brief Adds the elements between the current and new capacity as free space. */
++		void Grow(uint32_t newCapacity)
++		{
++			if (newCapacity <= capacity)
++				return;
++			const uint32_t previous = std::exchange(capacity, newCapacity);
++			Free(previous, newCapacity - previous);
++		}
++
++		uint32_t Capacity() const { return capacity; }
++
++	private:
++		void Insert(uint32_t offset, uint32_t count)
++		{
++			freeRanges.emplace(offset, count);
++			rangesBySize.emplace(count, offset);
++		}
++
++		void Erase(std::map<uint32_t, uint32_t>::iterator range)
++		{
++			rangesBySize.erase({ range->second, range->first });
++			freeRanges.erase(range);
++		}
++
++		std::map<uint32_t, uint32_t> freeRanges;               // Offset to element count.
++		std::set<std::pair<uint32_t, uint32_t>> rangesBySize;  // Element count and offset, so allocation stays logarithmic.
++		uint32_t capacity = 0;
++	};
++}
+diff --git a/tools/softbody-compat.py b/tools/softbody-compat.py
+new file mode 100644
+index 000000000..083dedde4
+--- /dev/null
++++ b/tools/softbody-compat.py
+@@ -0,0 +1,149 @@
++"""Check that the Soft Body feature's descriptor bits and vertex output semantics are its own.
++
++Run on a tree that has Soft Body, such as a fork's integration branch. The options first move a bit, a
++semantic or the record slots, for fitting Soft Body to a fork. Register overlaps show up as compile
++errors in tools/softbody-shader-check.py. Exit status 1 on a collision, unless --allow-collision
++names it as known.
++
++Usage:
++  python tools/softbody-compat.py --root DIR [--lighting-bit N] [--effect-bit N] [--utility-bit N]
++      [--lighting-contact N] [--utility-world N] [--curve-semantic N] [--record-slot N]
++      [--allow-collision lighting|effect|utility[:ENTRY] ...]
++
++--allow-collision lighting:WorldMap accepts Soft Body sharing its Lighting bit with WorldMap and nothing else.
++"""
++
++import argparse
++import os
++import re
++import sys
++
++ENUMS = {"lighting": "LightingShaderFlags", "effect": "EffectShaderFlags", "utility": "UtilityShaderFlags"}
++# Lighting descriptors carry the technique in bits 24-29
++LIGHTING_TECHNIQUE_BITS = range(24, 30)
++RECORD_BUFFERS = ("Vertices", "Contacts", "Surfaces")
++
++
++def read(path):
++    with open(path, encoding="utf-8", newline="") as f:
++        return f.read()
++
++
++def write(path, text):
++    with open(path, "w", encoding="utf-8", newline="") as f:
++        f.write(text)
++
++
++def replace_one(text, pattern, replacement, what):
++    text, count = re.subn(pattern, replacement, text)
++    if count != 1:
++        sys.exit(f"{what} not found")
++    return text
++
++
++def enum_body(text, name):
++    match = re.search(r"enum class " + name + r"\b[^{]*\{(.*?)\};", text, re.S)
++    if not match:
++        sys.exit(f"enum {name} not found")
++    return match
++
++
++def set_bit(text, name, bit):
++    match = enum_body(text, name)
++    body = replace_one(match.group(1), r"(\n\s*SoftBody = )1u? << \d+,", rf"\g<1>1u << {bit},", f"{name}::SoftBody")
++    return text[: match.start(1)] + body + text[match.end(1) :]
++
++
++def bit_users(text, name):
++    users = {}
++    for entry, shift in re.findall(r"\n\s*(\w+)\s*=\s*1u?\s*<<\s*(\d+)", enum_body(text, name).group(1)):
++        users.setdefault(int(shift), []).append(entry)
++    return users
++
++
++def semantic(text, member):
++    return int(re.search(rf"\b{member}: TEXCOORD(\d+)", text).group(1))
++
++
++def semantic_users(text, index, members):
++    return [line.strip() for line in text.splitlines() if re.search(rf":\s*TEXCOORD{index}\b", line) and not any(m in line for m in members)]
++
++
++def main():
++    parser = argparse.ArgumentParser()
++    parser.add_argument("--root", required=True)
++    parser.add_argument("--lighting-bit", type=int)
++    parser.add_argument("--effect-bit", type=int)
++    parser.add_argument("--utility-bit", type=int)
++    parser.add_argument("--lighting-contact", type=int)
++    parser.add_argument("--utility-world", type=int)
++    parser.add_argument("--curve-semantic", type=int, help="first of the two TEXCOORDs of SoftBody::CurvePoint")
++    parser.add_argument("--record-slot", type=int, help="first of the three vertex shader texture slots of the records")
++    parser.add_argument("--allow-collision", nargs="*", default=[])
++    args = parser.parse_args()
++
++    header = os.path.join(args.root, "src", "ShaderCache.h")
++    source = os.path.join(args.root, "src", "Features", "SoftBody.cpp")
++    lighting = os.path.join(args.root, "package", "Shaders", "Lighting.hlsl")
++    utility = os.path.join(args.root, "package", "Shaders", "Utility.hlsl")
++    include = os.path.join(args.root, "features", "Soft Body", "Shaders", "SoftBody", "SoftBody.hlsli")
++
++    text = read(header)
++    for key, bit in (("lighting", args.lighting_bit), ("effect", args.effect_bit), ("utility", args.utility_bit)):
++        if bit is not None:
++            text = set_bit(text, ENUMS[key], bit)
++    write(header, text)
++    if args.lighting_contact is not None:
++        write(lighting, replace_one(read(lighting), r"(\bSoftBodyContact: TEXCOORD)\d+", rf"\g<1>{args.lighting_contact}", "SoftBodyContact"))
++    if args.utility_world is not None:
++        write(utility, replace_one(read(utility), r"(\bSoftBodyWorldPosition: TEXCOORD)\d+", rf"\g<1>{args.utility_world}", "SoftBodyWorldPosition"))
++    if args.curve_semantic is not None:
++        text = replace_one(read(include), r"(\bNormal: TEXCOORD)\d+", rf"\g<1>{args.curve_semantic}", "CurvePoint::Normal")
++        write(include, replace_one(text, r"(\bClipNormal: TEXCOORD)\d+", rf"\g<1>{args.curve_semantic + 1}", "CurvePoint::ClipNormal"))
++    if args.record_slot is not None:
++        text = read(include)
++        for i, name in enumerate(RECORD_BUFFERS):
++            text = replace_one(text, rf"(> {name} : register\(t)\d+\)", rf"\g<1>{args.record_slot + i})", f"{name} register")
++        write(include, text)
++        write(source, replace_one(read(source), r"(constexpr UINT kRecordSlot = )\d+;", rf"\g<1>{args.record_slot};", "kRecordSlot"))
++
++    problems = []
++    text = read(header)
++    for key, name in ENUMS.items():
++        users = bit_users(text, name)
++        bit = next(shift for shift, entries in users.items() if "SoftBody" in entries)
++        others = [entry for entry in users[bit] if entry != "SoftBody"]
++        if key == "lighting" and bit in LIGHTING_TECHNIQUE_BITS:
++            others.append("the technique field")
++        print(f"{name}::SoftBody = 1 << {bit}" + (f"  shared with {', '.join(others)}" if others else ""))
++        if others:
++            problems.append((key, f"{name} bit {bit} is also used by {', '.join(others)}", others))
++        free = [shift for shift in range(32) if shift not in users and not (key == "lighting" and shift in LIGHTING_TECHNIQUE_BITS)]
++        print(f"  free bits: {free or 'none'}")
++
++    curve = semantic(read(include), "Normal")
++    slot = int(re.search(r"> Vertices : register\(t(\d+)\)", read(include)).group(1))
++    print(f"CurvePoint: TEXCOORD{curve}, TEXCOORD{curve + 1}; records: t{slot}-t{slot + 2}")
++    members = ("SoftBodyContact", "SoftBodyWorldPosition", "SoftBodyCurve")
++    for path, member, key in ((lighting, "SoftBodyContact", "lighting"), (utility, "SoftBodyWorldPosition", "utility")):
++        text = read(path)
++        own = semantic(text, member)
++        print(f"{os.path.basename(path)} {member}: TEXCOORD{own}")
++        if own in (curve, curve + 1):
++            problems.append((key, f"{member} TEXCOORD{own} is also a CurvePoint semantic", []))
++        for index in (own, curve, curve + 1):
++            for line in semantic_users(text, index, members):
++                problems.append((key, f"{os.path.basename(path)} TEXCOORD{index} is also used by: {line}", []))
++
++    failed = False
++    for key, message, entries in problems:
++        known = key in args.allow_collision or (entries and all(f"{key}:{entry}" in args.allow_collision for entry in entries))
++        failed |= not known
++        print(f"{'KNOWN' if known else 'COLLISION'}: {message}")
++        if os.environ.get("GITHUB_ACTIONS"):
++            print(f"::{'warning' if known else 'error'}::{message}")
++    return 1 if failed else 0
++
++
++if __name__ == "__main__":
++    sys.exit(main())
+diff --git a/tools/softbody-shader-check.py b/tools/softbody-shader-check.py
+new file mode 100644
+index 000000000..f1faeed2a
+--- /dev/null
++++ b/tools/softbody-shader-check.py
+@@ -0,0 +1,84 @@
++"""Compile the Soft Body shader variants with fxc.
++
++Soft Body variants are selected per draw at runtime, so the shader validation config never sees
++SOFT_BODY. This compiles a fixed set of vertex, hull, domain and pixel variants of Lighting, Utility
++and Effect with it defined. Exit status is the number of variants that failed.
++
++Usage: python tools/softbody-shader-check.py [--root DIR] [--fxc PATH] [--opt O0|O1|O2|O3|Od] [--define NAME ...] [--no-curve]
++"""
++
++import argparse
++import glob
++import os
++import subprocess
++import sys
++import tempfile
++
++
++PROFILES = {"VSHADER": "vs_5_0", "HULLSHADER": "hs_5_0", "DOMAINSHADER": "ds_5_0", "PSHADER": "ps_5_0"}
++CURVE = ("VSHADER", "HULLSHADER", "DOMAINSHADER")
++
++# (shader, stages, defines); SOFT_BODY is added to every variant
++VARIANTS = [
++    ("Lighting", CURVE, ["SKINNED"]),
++    ("Lighting", CURVE, ["SKINNED", "MODELSPACENORMALS", "SPECULAR", "SOFT_LIGHTING"]),
++    ("Lighting", CURVE, ["SKINNED", "EYE"]),
++    ("Lighting", ("PSHADER",), ["SKINNED", "DEFERRED", "TRUE_PBR"]),
++    ("Lighting", ("PSHADER",), ["SKINNED", "MODELSPACENORMALS", "SPECULAR", "SOFT_LIGHTING", "DEFERRED"]),
++    ("Utility", ("VSHADER",), ["SKINNED", "RENDER_DEPTH"]),
++    ("Utility", CURVE, ["SKINNED", "RENDER_DEPTH", "SOFT_BODY_UTILITY_CURVE"]),
++    ("Utility", CURVE, ["SKINNED", "RENDER_SHADOWMAP", "NO_PIXEL_SHADER", "SOFT_BODY_UTILITY_CURVE"]),
++    ("Utility", CURVE, ["SKINNED", "VC", "TEXTURE", "ALPHA_TEST", "RENDER_SHADOWMAP", "RENDER_SHADOWMAP_CLAMPED", "SOFT_BODY_UTILITY_CURVE"]),
++    ("Utility", ("VSHADER",), ["SKINNED", "TEXTURE", "NORMALS", "RENDER_NORMAL"]),
++    ("Effect", ("VSHADER",), ["TEXCOORD", "SKINNED", "TEXTURE", "MOTIONVECTORS_NORMALS"]),
++    ("Effect", ("VSHADER",), ["TEXCOORD", "SKINNED", "NORMALS", "BINORMAL_TANGENT", "TEXTURE", "LIGHTING"]),
++]
++
++
++def find_fxc():
++    found = sorted(glob.glob(r"C:\Program Files (x86)\Windows Kits\10\bin\10.*\x64\fxc.exe"))
++    return found[-1] if found else "fxc"
++
++
++def main():
++    parser = argparse.ArgumentParser()
++    parser.add_argument("--root", default=os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
++    parser.add_argument("--fxc", default=None)
++    parser.add_argument("--opt", default="Od")
++    parser.add_argument("--define", nargs="*", default=[], help="added to every variant, such as VR")
++    parser.add_argument("--no-curve", action="store_true", help="skip the hull and domain stages")
++    args = parser.parse_args()
++    fxc = args.fxc or find_fxc()
++    root = args.root
++
++    includes = [os.path.join(root, "package", "Shaders")]
++    includes += sorted(glob.glob(os.path.join(root, "features", "*", "Shaders")))
++    include_args = [arg for path in includes for arg in ("/I", path)]
++
++    failures = 0
++    with tempfile.TemporaryDirectory() as out:
++        for shader, stages, defines in VARIANTS:
++            source = os.path.join(root, "package", "Shaders", shader + ".hlsl")
++            for stage in stages:
++                if args.no_curve and stage in ("HULLSHADER", "DOMAINSHADER"):
++                    continue
++                macros = [stage, "SOFT_BODY", *defines, *args.define]
++                cmd = [fxc, "/nologo", "/T", PROFILES[stage], "/E", "main", "/" + args.opt,
++                       "/Fo", os.path.join(out, "out.cso"), *include_args]
++                cmd += [arg for macro in macros for arg in ("/D", macro)]
++                cmd.append(source)
++                result = subprocess.run(cmd, capture_output=True, text=True)
++                label = f"{shader} {stage} {' '.join(defines + args.define)}"
++                if result.returncode:
++                    failures += 1
++                    print(f"FAIL {label}")
++                    errors = [line for line in (result.stdout + result.stderr).splitlines() if "error" in line]
++                    print("\n".join(errors[:20]))
++                else:
++                    print(f"ok   {label}")
++    print(f"{failures} failed")
++    return failures
++
++
++if __name__ == "__main__":
++    sys.exit(main())
+-- 
+2.43.0
+
