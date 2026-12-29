@@ -1,7 +1,7 @@
-From 2eff9d5eabf2f6cad73c1bf61ffa73c458bdc750 Mon Sep 17 00:00:00 2001
+From a505a4da69b0b42ef2729c13eef9d6c01fa8af7c Mon Sep 17 00:00:00 2001
 From: soft-body-port <noreply@localhost>
 Date: Mon, 28 Dec 2026 17:12:16 -0500
-Subject: [PATCH] feat(soft-body): Soft Body on Community Shaders 2.2.0
+Subject: [PATCH] feat(soft-body): Soft Body on Community Shaders 2.2.1
 
 Port of the Soft Body feature from Twisted Shaders by TwistedModding
 (GPL-3.0 with the Community Shaders exceptions), without its other changes.
@@ -588,7 +588,7 @@ index 000000000..b0dfdbb68
 +OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 +SOFTWARE.
 diff --git a/package/SKSE/Plugins/CommunityShaders/Translations/en.json b/package/SKSE/Plugins/CommunityShaders/Translations/en.json
-index cfa66d400..7a0a37e29 100644
+index f1a9bca84..fa5e062cf 100644
 --- a/package/SKSE/Plugins/CommunityShaders/Translations/en.json
 +++ b/package/SKSE/Plugins/CommunityShaders/Translations/en.json
 @@ -4479,6 +4479,30 @@
@@ -693,7 +693,7 @@ index 8bc59740b..8654cd66a 100644
  #	endif
  
 diff --git a/package/Shaders/Lighting.hlsl b/package/Shaders/Lighting.hlsl
-index 74fc38c0b..af65518d5 100644
+index cdc692902..fd804b09f 100644
 --- a/package/Shaders/Lighting.hlsl
 +++ b/package/Shaders/Lighting.hlsl
 @@ -17,6 +17,10 @@
@@ -835,7 +835,7 @@ index 74fc38c0b..af65518d5 100644
  typedef VS_OUTPUT PS_INPUT;
  
  #if defined(TERRAIN_BLENDING)
-@@ -2586,6 +2663,17 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
+@@ -2610,6 +2687,17 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
  	}
  #	endif
  
@@ -2801,7 +2801,7 @@ index feafed373..2bc5c5974 100644
  
  		// Shader blocking data for developer mode
 diff --git a/src/State.cpp b/src/State.cpp
-index 5a406f770..62fc18972 100644
+index 3e66d0392..de0a57cc4 100644
 --- a/src/State.cpp
 +++ b/src/State.cpp
 @@ -32,6 +32,7 @@

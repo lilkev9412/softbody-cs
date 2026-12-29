@@ -1,17 +1,17 @@
-# Soft Body for Community Shaders 2.2.0
+# Soft Body for Community Shaders 2.2.1
 
-Adds the renderer side of Soft Body Physics to the official Community Shaders 2.2.0, so Twisted Shaders is not needed.
+Adds the renderer side of Soft Body Physics to the official Community Shaders 2.2.1, so Twisted Shaders is not needed.
 Unofficial: please don't send bug reports about it to the Community Shaders team or to TwistedModding.
 
 ## Build
 1. Create a new empty **public** GitHub repository.
-2. Add both files, keeping their paths: `softbody-community-shaders-2.2.0.patch` and `.github/workflows/build.yml`.
+2. Add both files, keeping their paths: `softbody-community-shaders-2.2.1.patch` and `.github/workflows/build.yml`.
 3. Open the Actions tab. The build starts when the files are committed.
-4. When it finishes, download `SoftBody-CommunityShaders-2.2.0-patch` at the bottom of the run page.
+4. When it finishes, download `SoftBody-CommunityShaders-2.2.1-patch` at the bottom of the run page.
 
 ## Install
 1. Disable Twisted Shaders.
-2. Install Community Shaders 2.2.0 (exactly that version) and its other requirements.
+2. Install Community Shaders 2.2.1 (exactly that version) and its other requirements.
 3. Install the built zip as a separate mod that overwrites Community Shaders.
 4. Clear the Community Shaders shader cache.
 5. Keep Soft Body Physics and Skyrim Runtime Extender enabled.

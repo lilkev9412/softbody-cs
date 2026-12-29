@@ -8,8 +8,8 @@ permissions:
     contents: read
 
 env:
-    CS_TAG: v2.2.0
-    PATCH: softbody-community-shaders-2.2.0.patch
+    CS_TAG: v2.2.1
+    PATCH: softbody-community-shaders-2.2.1.patch
 
 jobs:
     build:
@@ -83,6 +83,6 @@ jobs:
             - name: Upload the mod
               uses: actions/upload-artifact@v7
               with:
-                  name: SoftBody-CommunityShaders-2.2.0-patch
+                  name: SoftBody-CommunityShaders-2.2.1-patch
                   path: patch/
                   retention-days: 90
