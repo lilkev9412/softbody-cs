@@ -1,4 +1,4 @@
-From 1b46a61667c97d1b98d8462a16957e3fa5998a95 Mon Sep 17 00:00:00 2001
+From 2eff9d5eabf2f6cad73c1bf61ffa73c458bdc750 Mon Sep 17 00:00:00 2001
 From: soft-body-port <noreply@localhost>
 Date: Mon, 28 Dec 2026 17:12:16 -0500
 Subject: [PATCH] feat(soft-body): Soft Body on Community Shaders 2.2.0
@@ -19,14 +19,14 @@ Lighting bit 7, Effect bit 29, Utility bit 31; records at VS t121-t123.
  package/Shaders/Utility.hlsl                  |  70 +-
  src/Feature.cpp                               |   2 +
  src/FeatureBuffer.cpp                         |   4 +-
- src/Features/SoftBody.cpp                     | 797 ++++++++++++++++++
- src/Features/SoftBody.h                       | 234 +++++
- src/Features/SoftBodyProviders.cpp            | 471 +++++++++++
+ src/Features/SoftBody.cpp                     | 806 ++++++++++++++++++
+ src/Features/SoftBody.h                       | 236 +++++
+ src/Features/SoftBodyProviders.cpp            | 471 ++++++++++
  src/Features/SoftBodyProviders.h              |  50 ++
  src/Globals.cpp                               |   2 +
  src/Globals.h                                 |   2 +
  src/Profiler.h                                |  14 +
- src/ShaderCache.cpp                           |  18 +-
+ src/ShaderCache.cpp                           |  21 +-
  src/ShaderCache.h                             |  19 +-
  src/State.cpp                                 |  35 +
  src/State.h                                   |  14 +
@@ -35,7 +35,7 @@ Lighting bit 7, Effect bit 29, Utility bit 31; records at VS t121-t123.
  src/Utils/BufferRangeAllocator.h              |  92 ++
  tools/softbody-compat.py                      | 149 ++++
  tools/softbody-shader-check.py                |  84 ++
- 28 files changed, 2707 insertions(+), 12 deletions(-)
+ 28 files changed, 2720 insertions(+), 13 deletions(-)
  create mode 100644 features/Soft Body/Shaders/Features/SoftBody.ini
  create mode 100644 features/Soft Body/Shaders/SoftBody/Hull.hlsli
  create mode 100644 features/Soft Body/Shaders/SoftBody/SoftBody.hlsli
@@ -1025,10 +1025,10 @@ index 9c7763871..e5f508987 100644
  }
 diff --git a/src/Features/SoftBody.cpp b/src/Features/SoftBody.cpp
 new file mode 100644
-index 000000000..3689ae3ef
+index 000000000..d3ff1ce8f
 --- /dev/null
 +++ b/src/Features/SoftBody.cpp
-@@ -0,0 +1,797 @@
+@@ -0,0 +1,806 @@
 +#include "SoftBody.h"
 +
 +#include <imgui.h>
@@ -1075,6 +1075,7 @@ index 000000000..3689ae3ef
 +
 +	// A shape is drawn flat where the curve leaves its triangles by less than this: in pixels on screen, in world units in a shadow map
 +	constexpr float kFlatPixels = 0.5f;
++	constexpr uint kMissedFramesBeforeLog = 900;
 +	constexpr float kFlatShadowDepth = 0.05f;
 +
 +	constexpr auto kUtilityShadowMap = static_cast<uint32_t>(SIE::ShaderCache::UtilityShaderFlags::RenderShadowmap);
@@ -1620,13 +1621,21 @@ index 000000000..3689ae3ef
 +	const bool switchPixel = state->customPixelShader && type == RE::BSShader::Type::Lighting;
 +	const auto* vertexShader = state->customVertexShader ? shaderCache->GetVertexShader(a_shader, state->modifiedVertexDescriptor | variantBit) : nullptr;
 +	const auto* pixelShader = switchPixel ? shaderCache->GetPixelShader(a_shader, state->modifiedPixelDescriptor | variantBit) : nullptr;
-+	if (!vertexShader || (switchPixel && !pixelShader))
-+		slot.missed = frame;
++	if (!vertexShader || (switchPixel && !pixelShader)) {
++		if (std::exchange(slot.missed, frame) != frame)
++			++slot.missedFrames;
++		// Long past any compile: name the pass that keeps the shape undeformed, once each
++		if (slot.missedFrames > kMissedFramesBeforeLog && loggedMisses.size() < 32 && loggedMisses.emplace(type, state->modifiedVertexDescriptor).second)
++			logger::warn("[Soft Body] {} pass has no variant: vertex {:X} (technique {}, variant {}), pixel {:X} (switched {}, variant {})",
++				magic_enum::enum_name(type), state->modifiedVertexDescriptor, state->customVertexShader != nullptr, vertexShader != nullptr,
++				state->modifiedPixelDescriptor, switchPixel, pixelShader != nullptr);
++	}
 +	// Deformed only from the frame after one in which every pass of the shape had its variants, so the passes agree on depth
 +	if (frame - slot.missed <= 1)
 +		return;
 +
 +	if (slot.lastDrawn != frame) {
++		slot.missedFrames = 0;
 +		slot.resetMotion = !continued;
 +		slot.lastDrawn = frame;
 +		if (curveStrength > 0.0f && hasSurfaces)
@@ -1828,10 +1837,10 @@ index 000000000..3689ae3ef
 +#undef I18N_KEY_PREFIX
 diff --git a/src/Features/SoftBody.h b/src/Features/SoftBody.h
 new file mode 100644
-index 000000000..73e8d7050
+index 000000000..cc6c7fee6
 --- /dev/null
 +++ b/src/Features/SoftBody.h
-@@ -0,0 +1,234 @@
+@@ -0,0 +1,236 @@
 +#pragma once
 +
 +#include "Buffer.h"
@@ -1963,6 +1972,7 @@ index 000000000..73e8d7050
 +		ShapeBufferData shapeData{};
 +		const void* skeleton = nullptr;
 +		uint missed = 0;
++		uint missedFrames = 0;  // frames in a row with a pass whose variant was missing
 +		std::optional<uint> lastDrawn;
 +		bool resetMotion = false;
 +		uint seen = 0;
@@ -2043,6 +2053,7 @@ index 000000000..73e8d7050
 +	std::optional<Profiler::ScopedPass> layerTiming;
 +	uint frame = UINT_MAX;
 +	bool bound = false;
++	std::set<std::pair<RE::BSShader::Type, uint32_t>> loggedMisses;
 +	uint32_t variant = 0;           // descriptor bit of the SOFT_BODY variants bound for this draw, 0 when none are
 +	bool pixelVariant = false;      // the pixel shader was switched too
 +	bool curvePending = false;      // the shape bound for this draw is to be curved
@@ -2665,7 +2676,7 @@ index 33d11a7fa..7d6167ade 100644
  	 * @brief Records a zero sample for a pass skipped on purpose this frame, so its row reads 0 instead of its last cost.
  	 * @param name Pass identifier, as given to BeginPass. Ignored if that pass began this frame or has no row yet.
 diff --git a/src/ShaderCache.cpp b/src/ShaderCache.cpp
-index 9fc90b79d..caccab507 100644
+index 9fc90b79d..8450d48f4 100644
 --- a/src/ShaderCache.cpp
 +++ b/src/ShaderCache.cpp
 @@ -22,6 +22,7 @@
@@ -2721,6 +2732,16 @@ index 9fc90b79d..caccab507 100644
  		standalonePending.fetch_add(1, std::memory_order_relaxed);
  		compilationSet.EnqueueAux(
  			[this, sourcePath = std::move(sourcePath), entryPoint = std::move(entryPoint), defines = std::move(defines),
+@@ -3987,7 +4001,8 @@ namespace SIE
+ 			return;
+ 		auto inProgressIt = tasksInProgress.find(task);
+ 		auto processedIt = processedTasks.find(task);
+-		if (inProgressIt == tasksInProgress.end() && processedIt == processedTasks.end() && !demandedTasks.contains(task) && !globals::shaderCache->GetCompletedShader(task)) {
++		// Shared bytecode still needs a runtime shader object for each descriptor.
++		if (inProgressIt == tasksInProgress.end() && processedIt == processedTasks.end() && !demandedTasks.contains(task)) {
+ 			LARGE_INTEGER now;
+ 			QueryPerformanceCounter(&now);
+ 			auto queuedTask = task;
 diff --git a/src/ShaderCache.h b/src/ShaderCache.h
 index feafed373..2bc5c5974 100644
 --- a/src/ShaderCache.h
