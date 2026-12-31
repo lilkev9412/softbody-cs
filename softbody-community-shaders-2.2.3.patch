@@ -1,7 +1,7 @@
-From a505a4da69b0b42ef2729c13eef9d6c01fa8af7c Mon Sep 17 00:00:00 2001
+From 8d16cde130b0d52853664959c56f4c24e3eaa303 Mon Sep 17 00:00:00 2001
 From: soft-body-port <noreply@localhost>
 Date: Mon, 28 Dec 2026 17:12:16 -0500
-Subject: [PATCH] feat(soft-body): Soft Body on Community Shaders 2.2.1
+Subject: [PATCH] feat(soft-body): Soft Body on Community Shaders 2.2.3
 
 Port of the Soft Body feature from Twisted Shaders by TwistedModding
 (GPL-3.0 with the Community Shaders exceptions), without its other changes.
@@ -588,10 +588,10 @@ index 000000000..b0dfdbb68
 +OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 +SOFTWARE.
 diff --git a/package/SKSE/Plugins/CommunityShaders/Translations/en.json b/package/SKSE/Plugins/CommunityShaders/Translations/en.json
-index f1a9bca84..fa5e062cf 100644
+index b8d4e64b0..95aa3a7b7 100644
 --- a/package/SKSE/Plugins/CommunityShaders/Translations/en.json
 +++ b/package/SKSE/Plugins/CommunityShaders/Translations/en.json
-@@ -4479,6 +4479,30 @@
+@@ -4480,6 +4480,30 @@
      "feature.skylighting.rebuild": "Rebuild Skylighting",
      "feature.skylighting.rebuild_tooltip": "Changes below require rebuilding, a loading screen, or moving away from the current location to apply.",
      "feature.skylighting.specular_min_visibility": "Specular Min Visibility",
@@ -623,10 +623,10 @@ index f1a9bca84..fa5e062cf 100644
      "feature.sss.base_profile": "Base Profile",
      "feature.sss.blur_radius": "Blur Radius",
 diff --git a/package/Shaders/Common/SharedData.hlsli b/package/Shaders/Common/SharedData.hlsli
-index ce097f6e1..633efc8c4 100644
+index 5d314f29d..ada96da4b 100644
 --- a/package/Shaders/Common/SharedData.hlsli
 +++ b/package/Shaders/Common/SharedData.hlsli
-@@ -681,6 +681,13 @@ namespace SharedData
+@@ -683,6 +683,13 @@ namespace SharedData
  		float4 Moons;      // x: droplet size in micrometres, y: corona strength, z: pillar brightness, w: moon halo brightness
  	};
  
@@ -640,7 +640,7 @@ index ce097f6e1..633efc8c4 100644
  	cbuffer FeatureData : register(b6)
  	{
  		GrassLightingSettings grassLightingSettings;
-@@ -709,6 +716,7 @@ namespace SharedData
+@@ -711,6 +718,7 @@ namespace SharedData
  		ProceduralSunSettings proceduralSunSettings;
  		ProceduralAuroraSettings proceduralAuroraSettings;
  		AtmosphericOpticsSettings atmosphericOpticsSettings;
@@ -693,7 +693,7 @@ index 8bc59740b..8654cd66a 100644
  #	endif
  
 diff --git a/package/Shaders/Lighting.hlsl b/package/Shaders/Lighting.hlsl
-index cdc692902..fd804b09f 100644
+index 5bdf0d693..94f3de82a 100644
 --- a/package/Shaders/Lighting.hlsl
 +++ b/package/Shaders/Lighting.hlsl
 @@ -17,6 +17,10 @@
@@ -835,7 +835,7 @@ index cdc692902..fd804b09f 100644
  typedef VS_OUTPUT PS_INPUT;
  
  #if defined(TERRAIN_BLENDING)
-@@ -2610,6 +2687,17 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
+@@ -2615,6 +2692,17 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
  	}
  #	endif
  
@@ -2801,7 +2801,7 @@ index feafed373..2bc5c5974 100644
  
  		// Shader blocking data for developer mode
 diff --git a/src/State.cpp b/src/State.cpp
-index 3e66d0392..de0a57cc4 100644
+index 91e1197a3..184ebaf89 100644
 --- a/src/State.cpp
 +++ b/src/State.cpp
 @@ -32,6 +32,7 @@
@@ -2812,7 +2812,7 @@ index 3e66d0392..de0a57cc4 100644
  #include "Features/TerrainBlending.h"
  #include "Features/TerrainHelper.h"
  #include "Features/TreeWind.h"
-@@ -232,6 +233,9 @@ void State::Draw(bool a_isCompute)
+@@ -239,6 +240,9 @@ void State::Draw(bool a_isCompute)
  			globals::features::treeWind.SetShaderResources(context);
  		}
  
@@ -2822,7 +2822,7 @@ index 3e66d0392..de0a57cc4 100644
  		if (globals::features::extendedMaterials.loaded) {
  			ZoneScopedN("ExtendedMaterials::PrepareHeightPyramids");
  			globals::features::extendedMaterials.PrepareHeightPyramids(context);
-@@ -275,6 +279,37 @@ void State::Draw(bool a_isCompute)
+@@ -282,6 +286,37 @@ void State::Draw(bool a_isCompute)
  	}
  }
  
@@ -2861,7 +2861,7 @@ index 3e66d0392..de0a57cc4 100644
  {
  	auto lock = Lock();
 diff --git a/src/State.h b/src/State.h
-index 923b7d485..5aca79b86 100644
+index 072bad139..1d625d9b5 100644
 --- a/src/State.h
 +++ b/src/State.h
 @@ -91,6 +91,18 @@ public:
@@ -2883,7 +2883,7 @@ index 923b7d485..5aca79b86 100644
  	/** @brief Accumulates per-shader-type draw call counts and frame timing for the performance overlay. */
  	void Debug();
  	/** @brief Queue loading menu edges without touching render resources. */
-@@ -701,6 +713,8 @@ private:
+@@ -702,6 +714,8 @@ private:
  	bool postProcessingFallback = false;
  	inline static SharedDataCB sharedData{};
  	uint historyResetFrame = UINT_MAX;
